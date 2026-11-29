@@ -71,6 +71,22 @@ on:
         description: Export and validate a standalone shared-build ImageBuilder bundle.
         default: false
         type: boolean
+      ipq_common_producer:
+        description: Compile only the allowlisted architecture-independent IPQ package.
+        default: false
+        type: boolean
+      ipq_common_source_commit:
+        description: Source revision from the experimental common package job.
+        default: ""
+        type: string
+      ipq_common_consumer:
+        description: Reuse the allowlisted IPQ package in an independent device build.
+        default: false
+        type: boolean
+    outputs:
+      ipq_common_source_commit:
+        description: Exact OpenWrt source revision used by the common package job.
+        value: ${{ jobs.build.outputs.source_commit }}
 
 jobs:
   build:
@@ -79,6 +95,8 @@ jobs:
     # ubuntu-22.04 当前镜像 20260907.292 的 step6 hang / step7 gnu.org 超时已由脚本层 workaround
     # 规避（strip full-upgrade + automake 多源 fallback）。若仍不稳，plan B 是迁移 ubuntu-24.04。
     runs-on: ubuntu-22.04
+    outputs:
+      source_commit: ${{ steps.clone-source.outputs.source-commit }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@main
@@ -242,8 +260,20 @@ jobs:
         id: clone-source
         shell: bash
         working-directory: /workdir
+        env:
+          IPQ_COMMON_SOURCE_COMMIT: ${{ inputs.ipq_common_source_commit }}
+          IPQ_COMMON_CONSUMER: ${{ inputs.ipq_common_consumer }}
         run: |
-          git clone -b "${{ inputs.repo_branch }}" "${{ inputs.repo_url }}" --single-branch --depth 1 openwrt
+          if [[ "$IPQ_COMMON_CONSUMER" == true ]]; then
+            [[ "$IPQ_COMMON_SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+            git init -q openwrt
+            git -C openwrt remote add origin "${{ inputs.repo_url }}"
+            git -C openwrt fetch --depth=1 origin "$IPQ_COMMON_SOURCE_COMMIT"
+            git -C openwrt checkout --detach FETCH_HEAD
+            test "$(git -C openwrt rev-parse HEAD)" = "$IPQ_COMMON_SOURCE_COMMIT"
+          else
+            git clone -b "${{ inputs.repo_branch }}" "${{ inputs.repo_url }}" --single-branch --depth 1 openwrt
+          fi
           ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
           git fetch --tags || true
@@ -254,6 +284,7 @@ jobs:
           echo "::endgroup::"
           echo "OPENWRT_PATH=$PWD" >> "$GITHUB_ENV"
           echo "openwrt-path=$PWD" >> "$GITHUB_OUTPUT"
+          echo "source-commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Update feeds and run custom script part 1
         shell: bash
@@ -431,13 +462,50 @@ jobs:
 
       - name: Cache toolchain
         uses: HiGarfield/cachewrtbuild@main
-        if: ${{ inputs.cache_toolchain != 'false' }}
+        if: ${{ inputs.cache_toolchain != 'false' && !inputs.ipq_common_producer && !inputs.ipq_common_consumer }}
         with:
           ccache: true
           mixkey: ${{ github.workflow }}-${{ inputs.workflow_name }}-${{ hashFiles(inputs.config_file, '**/scripts-part*.sh') }}-${{ steps.cache-input.outputs.fingerprint }}
           prefix: ${{ steps.clone-source.outputs.openwrt-path }}
 
+      - name: Compile the allowlisted IPQ common APK
+        if: ${{ inputs.ipq_common_producer && !inputs.producer_validation && !inputs.shared_build }}
+        shell: bash
+        run: |
+          cd "$OPENWRT_PATH"
+          python3 "$GITHUB_WORKSPACE/sh/ipq-common-packages.py" preflight "$PWD"
+          make -j"$(nproc)" tools/compile
+          make -j"$(nproc)" toolchain/compile
+          make -j"$(nproc)" package/system/ca-certificates/compile
+          python3 "$GITHUB_WORKSPACE/sh/ipq-common-packages.py" export "$PWD" "$RUNNER_TEMP/ipq-common-apk"
+
+      - name: Upload IPQ common APK
+        if: ${{ inputs.ipq_common_producer && !inputs.producer_validation && !inputs.shared_build }}
+        uses: actions/upload-artifact@main
+        with:
+          name: ipq-common-ca-bundle-${{ github.run_id }}
+          path: ${{ runner.temp }}/ipq-common-apk/
+          if-no-files-found: error
+
+      - name: Download IPQ common APK
+        if: ${{ inputs.ipq_common_consumer && !inputs.shared_build }}
+        uses: actions/download-artifact@main
+        with:
+          name: ipq-common-ca-bundle-${{ github.run_id }}
+          path: ${{ runner.temp }}/ipq-common-apk
+
+      - name: Enable verified ca-bundle reuse
+        if: ${{ inputs.ipq_common_consumer && !inputs.shared_build }}
+        shell: bash
+        run: |
+          script="$GITHUB_WORKSPACE/sh/ipq-common-packages.py"
+          bundle="$RUNNER_TEMP/ipq-common-apk"
+          python3 "$script" prepare "$OPENWRT_PATH" "$bundle"
+          echo "IPQ_COMMON_APK_SCRIPT=$script" >> "$GITHUB_ENV"
+          echo "IPQ_COMMON_APK_BUNDLE=$bundle" >> "$GITHUB_ENV"
+
       - name: Download packages
+        if: ${{ !inputs.ipq_common_producer }}
         shell: bash
         run: |
           cd openwrt
@@ -449,11 +517,17 @@ jobs:
           find dl -size -1024c -exec rm -f {} \;
 
       - name: Compile firmware
+        if: ${{ !inputs.ipq_common_producer }}
         shell: bash
         run: |
           cd openwrt
           echo "Compiling with $(nproc) threads..."
           make -j"$(expr "$(nproc)" + 1)" || make -j1 V=s
+
+      - name: Check the common APK in the device firmware
+        if: ${{ inputs.ipq_common_consumer && !inputs.shared_build }}
+        shell: bash
+        run: python3 "$IPQ_COMMON_APK_SCRIPT" verify "$OPENWRT_PATH" "$IPQ_COMMON_APK_BUNDLE"
 
       - name: Stage and validate IPQ ImageBuilder producer
         if: ${{ inputs.producer_validation }}
@@ -571,7 +645,7 @@ jobs:
           overwrite: true
 
       - name: Remove temporary build files
-        if: success()
+        if: ${{ success() && !inputs.ipq_common_producer }}
         shell: bash
         run: |
           cd openwrt
@@ -579,7 +653,7 @@ jobs:
 
       - name: Organize firmware files
         id: organize
-        if: ${{ !inputs.producer_validation }}
+        if: ${{ !inputs.producer_validation && !inputs.ipq_common_producer }}
         shell: bash
         run: |
           cd openwrt/bin/targets/*/*
@@ -620,7 +694,7 @@ jobs:
           done
 
       - name: Extract LuCI package list from final build config
-        if: ${{ !inputs.shared_build }}
+        if: ${{ !inputs.shared_build && !inputs.ipq_common_producer }}
         shell: bash
         run: |
           CONFIG_BUILDINFO="${{ steps.organize.outputs.firmware-path }}/config.buildinfo"
@@ -646,7 +720,7 @@ jobs:
 
       - name: Upload package list artifact
         uses: actions/upload-artifact@main
-        if: ${{ !inputs.shared_build && !inputs.producer_validation }}
+        if: ${{ !inputs.shared_build && !inputs.producer_validation && !inputs.ipq_common_producer }}
         with:
           name: package-list-${{ inputs.device }}
           path: ${{ github.workspace }}/packages.txt
@@ -666,7 +740,7 @@ jobs:
           path: ${{ github.workspace }}/all-artifacts/package-list-JDC-AX6600/*
 
       - name: Upload firmware artifact
-        if: ${{ !inputs.shared_build && !inputs.producer_validation }}
+        if: ${{ !inputs.shared_build && !inputs.producer_validation && !inputs.ipq_common_producer }}
         uses: actions/upload-artifact@main
         with:
           name: firmware-${{ inputs.device }}

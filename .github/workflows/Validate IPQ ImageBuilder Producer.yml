@@ -6,6 +6,10 @@ on:
       - feat/ipq-shared-build
   workflow_dispatch:
     inputs:
+      common_packages:
+        description: Run the ca-bundle reuse pilot with independently built IPQ kernels and drivers.
+        default: false
+        type: boolean
       docker:
         description: Include Docker in the shared build.
         required: false
@@ -20,6 +24,7 @@ on:
 jobs:
   producer:
     name: Build and validate the shared IPQ ImageBuilder
+    if: ${{ !inputs.common_packages }}
     uses: ./.github/workflows/_openwrt-build-device.yml
     with:
       device: IPQ60xx
@@ -30,3 +35,7 @@ jobs:
       shared_build: true
       shared_docker: ${{ inputs.docker || false }}
       producer_validation: true
+  common_packages:
+    name: Validate IPQ common package reuse
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.common_packages }}
+    uses: ./.github/workflows/Validate IPQ Common Packages.yml

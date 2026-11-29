@@ -1,0 +1,41 @@
+name: Validate IPQ Common Packages
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  packages:
+    name: Compile the IPQ common userspace package
+    uses: ./.github/workflows/_openwrt-build-device.yml
+    with:
+      device: IPQ-Common
+      workflow_name: IPQ60xx-Shared
+      config_file: ./config/axt1800.config
+      repo_url: https://github.com/m0eak/libwrt.git
+      repo_branch: 25.12.6
+      ipq_common_producer: true
+
+  images:
+    name: Validate independent firmware for ${{ matrix.device }}
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: AXT-1800
+            config: ./config/axt1800.config
+          - device: JDC-AX6600
+            config: ./config/jdcax6600.config
+    uses: ./.github/workflows/_openwrt-build-device.yml
+    with:
+      device: ${{ matrix.device }}
+      workflow_name: ${{ matrix.device }}
+      config_file: ${{ matrix.config }}
+      repo_url: https://github.com/m0eak/libwrt.git
+      repo_branch: 25.12.6
+      ipq_common_consumer: true
+      ipq_common_source_commit: ${{ needs.packages.outputs.ipq_common_source_commit }}

@@ -685,8 +685,9 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertEqual(set(events), {"push", "workflow_dispatch"})
         self.assertEqual(events["push"]["branches"], ["feat/ipq-shared-build"])
         jobs = workflow.get("jobs", {})
-        self.assertEqual(set(jobs), {"producer"})
+        self.assertEqual(set(jobs), {"producer", "common_packages"})
         producer_job = jobs["producer"]
+        self.assertEqual(producer_job["if"], "${{ !inputs.common_packages }}")
         self.assertEqual(
             producer_job["uses"], "./.github/workflows/_openwrt-build-device.yml"
         )
