@@ -14,6 +14,9 @@ inputs:
   release-files:
     description: Newline-separated glob list passed to softprops/action-gh-release.
     required: true
+  artifact-pattern:
+    description: Optional artifact name pattern for the release download.
+    default: ""
   keep-latest:
     description: Number of releases to keep.
     default: "10"
@@ -25,6 +28,7 @@ runs:
       uses: actions/download-artifact@v4
       with:
         path: all-artifacts
+        pattern: ${{ inputs.artifact-pattern }}
 
     - name: Show downloaded artifact layout
       shell: bash
