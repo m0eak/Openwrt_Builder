@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -98,6 +99,39 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class ToolchainRestoreTests(unittest.TestCase):
+    def test_reuse_allows_firmware_host_packages_but_checks_producer_stamps(self):
+        helper = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            bundle = source / "bundle"
+            bundle.mkdir()
+            contract = {"make": {
+                "TOOLCHAIN_DIR_NAME": "toolchain-aarch64_cortex-a53_gcc-14.3.0_musl",
+                "tools_enabled": "y",
+            }}
+            contract_file = source / "contract.json"
+            contract_file.write_text(json.dumps(contract))
+            (tools, cross) = helper.toolchain_stamps(source, contract)
+            host_stamp = tools.with_name(".zstd_installed")
+            gcc_stamp = cross.with_name(".gcc_final_installed")
+            for stamp in (tools, cross, host_stamp, gcc_stamp):
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.touch()
+            (bundle / "installed.json").write_text(
+                json.dumps(helper.stamp_snapshot([host_stamp, gcc_stamp]))
+            )
+            # APK is a firmware host package, installed after the restore.
+            tools.with_name(".apk_installed").touch()
+            helper.verify_reuse(source, contract_file, bundle)
+            host_stamp.unlink()
+            with self.assertRaisesRegex(ValueError, r"missing.*\.zstd_installed"):
+                helper.verify_reuse(source, contract_file, bundle)
+            host_stamp.touch()
+            previous = gcc_stamp.stat().st_mtime_ns
+            os.utime(gcc_stamp, ns=(previous, previous + 1_000_000_000))
+            with self.assertRaisesRegex(ValueError, r"changed.*\.gcc_final_installed"):
+                helper.verify_reuse(source, contract_file, bundle)
+
     def test_rejects_mismatched_contract_and_corrupt_archive_before_extraction(self):
         helper = load_helper()
         with tempfile.TemporaryDirectory() as tmp:

@@ -190,8 +190,23 @@ def restore_tools(source, contract_file, bundle, expected_key):
 def verify_reuse(source, contract_file, bundle):
     contract = json.loads(contract_file.read_text())
     _, stamps = installed_stamps(source, contract)
-    if stamp_snapshot(stamps) != json.loads((bundle / "installed.json").read_text()):
-        raise ValueError("OpenWrt rebuilt installed host tools or the cross toolchain")
+    producer_stamps = json.loads((bundle / "installed.json").read_text())
+    if not producer_stamps:
+        raise ValueError("missing producer stamp snapshot")
+    current_stamps = stamp_snapshot(stamps)
+    # Packages such as apk and fwtool install their own host tools while
+    # building firmware. New stamps do not change what the producer supplied.
+    missing = sorted(producer_stamps.keys() - current_stamps.keys())
+    changed = sorted(
+        stamp for stamp in producer_stamps.keys() & current_stamps.keys()
+        if producer_stamps[stamp] != current_stamps[stamp]
+    )
+    if missing or changed:
+        details = []
+        for label, paths in (("missing", missing), ("changed", changed)):
+            if paths:
+                details.append(f"{label}: " + ", ".join(os.path.relpath(path, source) for path in paths))
+        raise ValueError("producer tools or cross toolchain were not reused (" + "; ".join(details) + ")")
     print("Reused producer host tools and cross toolchain")
 
 
