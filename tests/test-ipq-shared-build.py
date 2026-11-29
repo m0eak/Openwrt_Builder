@@ -431,6 +431,28 @@ class PackageListTests(unittest.TestCase):
             self.assertEqual(pa.read_text().splitlines(), ["luci-app-mosdns", "luci-app-passwall2"])
             self.assertEqual(pb.read_text().splitlines(), ["luci-app-aria2", "luci-app-mosdns"])
 
+    def test_empty_flavor_includes_all_manifest_packages_and_default_stays_luci_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "device.manifest"
+            manifest.write_text(
+                "base-files - 1\n"
+                "kernel - 2\n"
+                "luci-app-firewall - 3\n"
+                "kmod-ath11k - 4\n"
+            )
+
+            luci = h.extract_package_list(manifest, root / "packages.txt")
+            full = h.extract_package_list(
+                manifest, root / "packages-full.txt", flavor=""
+            )
+
+            self.assertEqual(luci.read_text().splitlines(), ["luci-app-firewall"])
+            self.assertEqual(
+                full.read_text().splitlines(),
+                ["base-files", "kernel", "kmod-ath11k", "luci-app-firewall"],
+            )
+
 
 class ManifestRuleTests(unittest.TestCase):
     def test_make_reads_each_device_rootfs_and_propagates_apk_errors(self):
@@ -560,15 +582,87 @@ class WorkflowStructureTests(unittest.TestCase):
         events = d.get("on", d.get(True, {}))
         self.assertTrue({"workflow_dispatch", "repository_dispatch", "schedule"} <= set(events))
         jobs = d.get("jobs", {})
-        self.assertEqual(set(jobs), {"build", "publish_release"})
-        self.assertNotIn("strategy", jobs["build"])
-        self.assertEqual(jobs["build"]["uses"], "./.github/workflows/_openwrt-build-device.yml")
-        with_inputs = jobs["build"].get("with", {})
+        self.assertEqual(set(jobs), {"producer", "image", "publish_release"})
+        self.assertNotIn("strategy", jobs["producer"])
+        self.assertEqual(jobs["producer"]["uses"], "./.github/workflows/_openwrt-build-device.yml")
+        with_inputs = jobs["producer"].get("with", {})
         self.assertEqual(with_inputs["workflow_name"], "IPQ60xx-Shared")
         self.assertEqual(with_inputs.get("shared_build"), True)
         self.assertEqual(with_inputs.get("shared_docker"), "${{ github.event.inputs.docker == 'true' }}")
+        self.assertEqual(with_inputs.get("producer_validation"), True)
         self.assertNotIn("${{ env.", with_inputs.get("repo_url", ""))
-        self.assertEqual(jobs["publish_release"]["needs"], "build")
+        self.assertEqual(jobs["image"]["needs"], "producer")
+        self.assertEqual(
+            jobs["image"]["strategy"]["matrix"]["include"],
+            [
+                {"profile": "glinet_gl-axt1800", "device": "AXT-1800"},
+                {"profile": "jdcloud_re-cs-02", "device": "JDC-AX6600"},
+            ],
+        )
+        image_steps = jobs["image"]["steps"]
+        download = next(
+            step for step in image_steps
+            if step.get("name") == "Download producer ImageBuilder artifact"
+        )
+        self.assertEqual(
+            download["with"]["name"],
+            "ipq-imagebuilder-producer-${{ github.run_id }}",
+        )
+        build_image = next(
+            step for step in image_steps
+            if step.get("name") == "Build and verify device image"
+        )
+        self.assertIn('make manifest "PROFILE=$PROFILE" "PACKAGES=$PACKAGE_ARGS"', build_image["run"])
+        self.assertIn('make image "PROFILE=$PROFILE" "PACKAGES=$PACKAGE_ARGS"', build_image["run"])
+        self.assertIn("ipq-imagebuilder-consumer.py", build_image["run"])
+        upload_names = {
+            step["with"]["name"]
+            for step in image_steps
+            if step.get("uses") == "actions/upload-artifact@main"
+        }
+        self.assertEqual(
+            upload_names,
+            {"firmware-${{ matrix.device }}", "package-list-${{ matrix.device }}"},
+        )
+        for upload in image_steps:
+            if upload.get("uses") == "actions/upload-artifact@main":
+                self.assertTrue(upload["with"]["overwrite"])
+        package_step = next(
+            step for step in image_steps
+            if step.get("name") == "Build and verify device image"
+        )
+        self.assertIn('--out "$PACKAGE_LIST_DIR/packages.txt"', package_step["run"])
+        self.assertIn('--out "$PACKAGE_LIST_DIR/packages-full.txt"', package_step["run"])
+        self.assertIn('--flavor ""', package_step["run"])
+        package_upload = next(
+            step for step in image_steps
+            if step.get("name") == "Upload device package list artifact"
+        )
+        self.assertIn("/package-list-${{ matrix.device }}/*", package_upload["with"]["path"])
+        self.assertEqual(jobs["publish_release"]["needs"], "image")
+        self.assertEqual(
+            jobs["publish_release"]["steps"][-1]["uses"],
+            "./.github/actions/openwrt-publish-release",
+        )
+        publish_action = yaml.safe_load(
+            (ROOT / ".github/actions/openwrt-publish-release/action.yml").read_text()
+        )
+        release_body_script = next(
+            step["run"] for step in publish_action["runs"]["steps"]
+            if step.get("name") == "Generate release tag and body"
+        )
+        self.assertIn("### LuCI package list", release_body_script)
+        self.assertIn('"$dir/packages.txt"', release_body_script)
+        self.assertIn('"$dir/packages-full.txt"', release_body_script)
+        self.assertRegex(
+            release_body_script,
+            r'(?s)full_package_heading_written=false.*?'
+            r'\[ -f "\$dir/packages-full\.txt" \] \|\| continue.*?'
+            r'if \[ "\$full_package_heading_written" = false \]; then\s+'
+            r'echo "" >> release-body\.md\s+'
+            r'echo "### Full package list \(from the firmware\)" >> release-body\.md\s+'
+            r'full_package_heading_written=true\s+fi',
+        )
 
         r = yaml.safe_load(reusable.read_text())
         steps = r["jobs"]["build"]["steps"]
@@ -632,6 +726,16 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("'CONFIG_USE_APK=y'", prepare)
         self.assertIn("ipq-imagebuilder-producer.py", stage["run"])
         self.assertIn('PRIVATE_KEY="$PWD/private-key.pem"', stage["run"])
+        stage_run = stage["run"]
+        reset_index = stage_run.index('rm -f "$BUNDLE/imagebuilder/packages/packages.adb"')
+        rebuild_index = stage_run.index('make -C "$BUNDLE/imagebuilder" package_index V=s')
+        clear_key_trap = stage_run.index("trap - EXIT")
+        package_intent = stage_run.index('ipq-imagebuilder-producer.py" package-intent')
+        repack = stage_run.index(' -cf "$BUNDLE/imagebuilder.repacked.tar.zst"')
+        self.assertLess(reset_index, rebuild_index)
+        self.assertLess(rebuild_index, clear_key_trap)
+        self.assertLess(clear_key_trap, package_intent)
+        self.assertLess(package_intent, repack)
         self.assertIn("Producer validation requires shared_build=true", prepare)
         self.assertIn("ARCHIVE_LIST=\"$(mktemp", stage["run"])
         self.assertIn(" -tf \"$BUNDLE/imagebuilder.tar.zst\" > \"$ARCHIVE_LIST\"", stage["run"])

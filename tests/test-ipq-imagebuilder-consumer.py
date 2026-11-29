@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import importlib.util
+import hashlib
 import os
 import shutil
 import subprocess
@@ -45,13 +46,16 @@ class ConsumerWorkflowStructureTests(unittest.TestCase):
         jobs = self.workflow["jobs"]
         self.assertEqual(set(jobs), {"consumer"})
         consumer = jobs["consumer"]
-        self.assertNotIn("strategy", consumer)
+        self.assertEqual(
+            consumer["strategy"]["matrix"]["profile"],
+            list(PROFILES),
+        )
         self.assertNotIn("publish", str(jobs).lower())
         self.assertNotIn("release", str(jobs).lower())
 
         inputs = _events(self.workflow)["workflow_dispatch"]["inputs"]
         self.assertTrue(inputs["producer_run_id"]["required"])
-        self.assertEqual(inputs["producer_run_attempt"]["default"], "1")
+        self.assertNotIn("producer_run_attempt", inputs)
         self.assertEqual(
             self.workflow["permissions"],
             {"actions": "read", "contents": "read"},
@@ -68,7 +72,7 @@ class ConsumerWorkflowStructureTests(unittest.TestCase):
         with_args = download["with"]
         self.assertEqual(
             with_args["name"],
-            "ipq-imagebuilder-producer-${{ inputs.producer_run_id }}-${{ inputs.producer_run_attempt }}",
+            "ipq-imagebuilder-producer-${{ inputs.producer_run_id }}",
         )
         self.assertEqual(with_args["run-id"], "${{ inputs.producer_run_id }}")
         self.assertEqual(with_args["repository"], "${{ github.repository }}")
@@ -87,37 +91,39 @@ class ConsumerWorkflowStructureTests(unittest.TestCase):
         self.assertEqual(len(upload_steps), 1)
         self.assertEqual(
             upload_steps[0]["with"]["name"],
-            "ipq-imagebuilder-producer-${{ github.run_id }}-${{ github.run_attempt }}",
+            "ipq-imagebuilder-producer-${{ github.run_id }}",
         )
         self.assertEqual(upload_steps[0]["with"]["include-hidden-files"], True)
+        self.assertEqual(upload_steps[0]["with"]["overwrite"], True)
         self.assertEqual(
             producer["jobs"]["producer"]["with"]["producer_validation"], True
         )
 
     def test_both_profiles_run_manifest_then_image(self):
-        steps = self.workflow["jobs"]["consumer"]["steps"]
-        profile_steps = {
-            step["name"]: step["run"]
-            for step in steps
-            if step.get("name", "").startswith("Validate ")
-            and "ImageBuilder consumer" in step.get("name", "")
-        }
-        self.assertEqual(len(profile_steps), 2)
+        job = self.workflow["jobs"]["consumer"]
+        steps = job["steps"]
+        build_step = next(
+            step for step in steps if step.get("name") == "Build and verify ImageBuilder consumer"
+        )
+        run = build_step["run"]
+        self.assertEqual(build_step["env"]["PROFILE"], "${{ matrix.profile }}")
+        self.assertIn('make manifest "PROFILE=$PROFILE" "PACKAGES=$PACKAGE_ARGS"', run)
+        self.assertIn('make image "PROFILE=$PROFILE" "PACKAGES=$PACKAGE_ARGS"', run)
+        self.assertIn("package-args", run)
+        self.assertIn("restore-recovery-images", run)
+        self.assertLess(
+            run.index('make manifest "PROFILE=$PROFILE"'),
+            run.index('make image "PROFILE=$PROFILE"'),
+        )
+        self.assertIn("imagebuilder.tar.zst", run)
+        self.assertIn("--strip-components=1", run)
+        self.assertIn('test -d "$WORKDIR/bin/targets/qualcommax/ipq60xx"', run)
+        self.assertIn('ipq-imagebuilder-consumer.py" verify', run)
+        self.assertIn('--profile "$PROFILE"', run)
         for profile in PROFILES:
-            matching = [run for name, run in profile_steps.items() if profile in name]
-            self.assertEqual(len(matching), 1)
-            run = matching[0]
-            manifest = f"make manifest PROFILE={profile}"
-            image = f"make image PROFILE={profile}"
-            self.assertIn(manifest, run)
-            self.assertIn(image, run)
-            self.assertLess(run.index(manifest), run.index(image))
-            self.assertIn("imagebuilder.tar.zst", run)
-            self.assertIn("--strip-components=1", run)
-            self.assertIn(
-                'test -d "$WORKDIR/bin/targets/qualcommax/ipq60xx"', run
-            )
+            self.assertIn(profile, job["strategy"]["matrix"]["profile"])
 
+        steps_by_name = {step.get("name"): step for step in steps}
         validation = next(
             step["run"]
             for step in steps
@@ -126,28 +132,62 @@ class ConsumerWorkflowStructureTests(unittest.TestCase):
         self.assertIn("ipq-imagebuilder-producer.py validate", validation)
         self.assertIn("provenance.json", validation)
         self.assertIn("SHA256SUMS", validation)
-        validation_index = next(
-            index
-            for index, step in enumerate(steps)
-            if step.get("name") == "Validate producer bundle and provenance"
+        self.assertIn("metadata/package-intent.json", validation)
+        self.assertLess(
+            list(steps_by_name).index("Validate producer bundle and provenance"),
+            list(steps_by_name).index("Build and verify ImageBuilder consumer"),
         )
-
-        for profile in PROFILES:
-            profile_index = next(
-                index
-                for index, step in enumerate(steps)
-                if step.get("name") == f"Validate {profile} ImageBuilder consumer"
-            )
-            run = steps[profile_index]["run"]
-            self.assertLess(validation_index, profile_index)
-            self.assertIn('ipq-imagebuilder-consumer.py" verify', run)
-            self.assertIn(f"--profile {profile}", run)
-            self.assertIn("--workdir \"$WORKDIR\"", run)
 
         for step in steps:
             if "run" in step:
                 self.assertNotIn("secrets.GITHUB_TOKEN", step["run"])
                 self.assertNotIn("artifact_url", step["run"].lower())
+
+
+class ConsumerPackageValidationTests(unittest.TestCase):
+    def test_package_arguments_accept_underscore_package_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            intent_path = Path(td) / "package-intent.json"
+            package = "ipq-wifi-glinet_gl-axt1800"
+            intent_path.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "common": [],
+                        "profiles": {
+                            PROFILES[0]: {
+                                "expected": [{"name": package, "version": "1"}],
+                                "excluded": [],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(consumer.package_arguments(intent_path, PROFILES[0]), [package])
+
+    def test_package_arguments_reject_obviously_invalid_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            intent_path = Path(td) / "package-intent.json"
+            intent_path.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "common": [],
+                        "profiles": {
+                            PROFILES[0]: {
+                                "expected": [{"name": "bad/name", "version": "1"}],
+                                "excluded": [],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(consumer.ConsumerError, "invalid record"):
+                consumer.package_arguments(intent_path, PROFILES[0])
 
 
 class ConsumerFixtureTests(unittest.TestCase):
@@ -180,6 +220,15 @@ class ConsumerFixtureTests(unittest.TestCase):
             "base-files\n", encoding="utf-8"
         )
         (output_dir / image_name).write_bytes(b"firmware")
+        required_images = consumer.REQUIRED_IMAGES[profile]
+        sums = []
+        for required_name in required_images:
+            contents = f"required:{required_name}".encode()
+            (output_dir / required_name).write_bytes(contents)
+            sums.append(
+                f"{hashlib.sha256(contents).hexdigest()}  {required_name}\n"
+            )
+        (output_dir / "sha256sums").write_text("".join(sums), encoding="utf-8")
         return workdir, image_name
 
     def test_verify_outputs_accepts_manifest_and_declared_images(self):
@@ -190,6 +239,51 @@ class ConsumerFixtureTests(unittest.TestCase):
                 result = consumer.verify_outputs(workdir, profile)
                 self.assertEqual(result["profile"], profile)
                 self.assertEqual(result["images"], [image_name])
+
+    def test_verify_outputs_checks_selected_and_excluded_package_intent(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profile = "glinet_gl-axt1800"
+            workdir, _ = self._write_output_fixture(root, profile)
+            exact = {"name": "base-files", "version": "1-r1"}
+            wildcard = {"name": "dnsmasq-full", "version": "*"}
+            intent_path = root / "package-intent.json"
+            intent_path.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "common": [exact],
+                        "profiles": {
+                            name: {
+                                "packages": [wildcard],
+                                "expected": [exact, wildcard],
+                                "excluded": ["dnsmasq"],
+                            }
+                            for name in PROFILES
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = (
+                workdir
+                / consumer.IMAGEBUILDER_BIN_DIR
+                / f"openwrt-qualcommax-ipq60xx-{profile}.manifest"
+            )
+            selected = "base-files - 1-r1\ndnsmasq-full - 2.90-r1\n"
+            manifest.write_text(selected, encoding="utf-8")
+
+            result = consumer.verify_outputs(
+                workdir, profile, package_intent_path=intent_path
+            )
+            self.assertEqual(result["verified_package_count"], 2)
+            self.assertEqual(result["verified_exclusions"], ["dnsmasq"])
+
+            manifest.write_text(selected + "dnsmasq - 2.90-r1\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                consumer.ConsumerError, "excluded packages are present: dnsmasq"
+            ):
+                consumer.verify_outputs(workdir, profile, package_intent_path=intent_path)
 
     def test_verify_outputs_rejects_missing_declared_image(self):
         with tempfile.TemporaryDirectory() as td:
@@ -212,6 +306,86 @@ class ConsumerFixtureTests(unittest.TestCase):
             ).unlink()
             with self.assertRaisesRegex(consumer.ConsumerError, "exactly one"):
                 consumer.verify_outputs(workdir, "jdcloud_re-cs-02")
+
+    def test_verify_outputs_requires_fixed_images_independent_of_profiles_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            workdir, _ = self._write_output_fixture(root, "glinet_gl-axt1800")
+            output_dir = workdir / "bin/targets/qualcommax/ipq60xx"
+            missing = consumer.REQUIRED_IMAGES["glinet_gl-axt1800"][0]
+            (output_dir / missing).unlink()
+            with self.assertRaisesRegex(consumer.ConsumerError, "required image"):
+                consumer.verify_outputs(workdir, "glinet_gl-axt1800")
+
+    def test_verify_outputs_checks_published_image_checksums(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            workdir, _ = self._write_output_fixture(root, "jdcloud_re-cs-02")
+            output_dir = workdir / "bin/targets/qualcommax/ipq60xx"
+            with (output_dir / "sha256sums").open("a") as stream:
+                stream.write(f"{'0' * 64}  {consumer.REQUIRED_IMAGES['jdcloud_re-cs-02'][0]}\n")
+            with self.assertRaisesRegex(consumer.ConsumerError, "checksum"):
+                consumer.verify_outputs(workdir, "jdcloud_re-cs-02")
+
+    def test_restore_uses_only_profile_scoped_producer_recovery_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profile = "glinet_gl-axt1800"
+            workdir, _ = self._write_output_fixture(root, profile)
+            output_dir = workdir / "bin/targets/qualcommax/ipq60xx"
+            fallback = consumer.PRODUCER_FALLBACK_IMAGES[profile][0]
+            (output_dir / fallback).unlink()
+            bundle = root / "bundle"
+            image_path = f"recovery/{profile}/{fallback}"
+            other_image_path = f"recovery/jdcloud_re-cs-02/{fallback}"
+            contents = b"producer image for AXT only"
+            digest = hashlib.sha256(contents).hexdigest()
+            checksum_lines = []
+            for relative, data in (
+                ("imagebuilder/.config", b"imagebuilder config"),
+                ("imagebuilder/staging_dir/target/.config", b"target config"),
+                (other_image_path, contents),
+                (image_path, contents),
+            ):
+                source = bundle / relative
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(data)
+                checksum_lines.append(f"{hashlib.sha256(data).hexdigest()} *./{relative}\n")
+            (bundle / "recovery" / "images.json").write_text(
+                json.dumps(
+                    {
+                        profile: {
+                            fallback: {
+                                "path": image_path,
+                                "sha256": digest,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sums_path = bundle / "SHA256SUMS"
+            sums_path.write_text("".join(checksum_lines), encoding="utf-8")
+
+            consumer.restore_recovery_images(bundle, workdir, profile)
+            result = consumer.verify_outputs(workdir, profile)
+
+            self.assertEqual((output_dir / fallback).read_bytes(), contents)
+            self.assertIn(fallback, result["required_images"])
+            with self.assertRaisesRegex(consumer.ConsumerError, "recovery image"):
+                consumer.restore_recovery_images(bundle, workdir, "jdcloud_re-cs-02")
+
+            (output_dir / fallback).unlink()
+            sums_path.write_text(f"{digest}  {other_image_path}\n", encoding="utf-8")
+            with self.assertRaisesRegex(consumer.ConsumerError, "recovery image checksum failed"):
+                consumer.restore_recovery_images(bundle, workdir, profile)
+
+            sums_path.write_text(
+                f"{digest}  {image_path}\n{'0' * 64} *./{image_path}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(consumer.ConsumerError, "conflicting checksum entries"):
+                consumer.restore_recovery_images(bundle, workdir, profile)
 
     def test_verify_outputs_accepts_root_profiles_fallback(self):
         with tempfile.TemporaryDirectory() as td:
