@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 try:
     import yaml
@@ -194,7 +195,14 @@ class ImageTests(unittest.TestCase):
                 directory.mkdir()
                 prefix, original, _ = self.make_output(directory, generic_manifest=generic)
                 firmware, package_list = Path(tmp) / "firmware", Path(tmp) / "package-list"
-                helper.stage_images(directory, PROFILE, firmware, package_list)
+                packageinfo = Path(tmp) / "packageinfo"
+                packageinfo.write_text("Package: kmod-hwmon-pwmfan\n@@\n")
+                manifest = dict(line.split(" - ", 1) for line in
+                                (directory / original).read_text().splitlines())
+                installed = manifest | {"kmod-hwmon-pwmfan": "1"}
+                with mock.patch.object(helper, "sysupgrade_packages", return_value=installed):
+                    helper.stage_images(directory, PROFILE, firmware, package_list,
+                                        unsquashfs="unsquashfs4", packageinfo=packageinfo)
                 self.assertTrue((directory / original).is_file())
                 self.assertTrue((firmware / f"{prefix}.manifest").is_file())
                 self.assertFalse((firmware / "mt7987-ram-comb-bl2.bin").exists())
@@ -207,7 +215,27 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual((package_list / "packages.txt").read_text().splitlines(), [
                     "luci-app-mtwifi-cfg", "luci-app-ttyd", "luci-app-wifischedule",
                 ])
-                self.assertIn("kmod-mt7993", (package_list / "packages-full.txt").read_text().splitlines())
+                self.assertEqual((package_list / "packages-full.txt").read_text().splitlines(),
+                                 sorted(installed))
+                self.assertIn("kmod-hwmon-pwmfan - 1", (firmware / f"{prefix}.manifest").read_text())
+                with mock.patch.object(helper, "sysupgrade_packages",
+                                       return_value=installed | {"ttyd": "wrong-version"}):
+                    with self.assertRaisesRegex(ValueError, "sysupgrade APK versions.*ttyd"):
+                        helper.stage_images(directory, PROFILE, firmware, package_list,
+                                            unsquashfs="unsquashfs4", packageinfo=packageinfo)
+
+    def test_selected_packages_use_apk_abi_names_and_reject_missing_apps(self):
+        helper = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config, pkginfo = directory / "config", directory / "packageinfo"
+            config.write_text("CONFIG_PACKAGE_libnghttp2=y\nCONFIG_PACKAGE_luci-app-ttyd=y\n"
+                              "CONFIG_PACKAGE_tt_feature=y\n")
+            pkginfo.write_text("Package: libnghttp2\nABI-Version: 14\n@@\n"
+                               "Package: luci-app-ttyd\n@@\n")
+            helper.check_buildinfo(config, pkginfo, {"libnghttp2-14", "luci-app-ttyd"})
+            with self.assertRaisesRegex(ValueError, "missing selected packages: luci-app-ttyd"):
+                helper.check_buildinfo(config, pkginfo, {"libnghttp2-14"})
 
     def test_bad_checksum_or_missing_advertised_image_fails(self):
         helper = load_helper()

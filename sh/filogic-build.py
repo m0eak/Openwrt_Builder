@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 
 
 RADIOS = {"glinet_gl-mt3600be": ("MT7993", "BE3600"), "tenda_be12-pro": ("MT7992", "BE7200")}
@@ -270,16 +272,80 @@ def verify_images(directory, profile):
     return files, records, packages
 
 
-def stage_images(directory, profile, firmware, package_list):
-    files, records, packages = verify_images(directory, profile)
+def sysupgrade_packages(image, profile, unsquashfs):
+    # OpenWrt's target-level manifest can omit device-specific packages.
+    # Read only the APK database from the root filesystem actually shipped.
+    with tempfile.TemporaryDirectory(prefix="filogic-rootfs-") as tmp:
+        rootfs = Path(tmp) / "root.squashfs"
+        with tarfile.open(image, "r:") as archive:
+            member = archive.getmember(f"sysupgrade-{profile}/root")
+            if not member.isfile() or member.size == 0:
+                raise ValueError(f"{profile} sysupgrade has no firmware root filesystem")
+            with archive.extractfile(member) as entry, rootfs.open("wb") as output:
+                shutil.copyfileobj(entry, output)
+        database = subprocess.check_output(
+            [unsquashfs, "-cat", rootfs, "lib/apk/db/installed"],
+            encoding="utf-8", errors="replace",
+        )
+    packages = {}
+    for record in database.strip().split("\n\n"):
+        name = re.search(r"^P:(\S+)$", record, re.M)
+        version = re.search(r"^V:(\S+)$", record, re.M)
+        if not name or not version or name[1] in packages:
+            raise ValueError(f"{profile} sysupgrade has an invalid APK database")
+        packages[name[1]] = version[1]
+    return packages
+
+
+def check_buildinfo(config, packageinfo, packages):
+    selected = set(re.findall(r"^CONFIG_PACKAGE_([\w.+-]+)=y$", config.read_text(), re.M))
+    metadata = packageinfo.read_text(encoding="utf-8", errors="replace")
+    names = re.split(r"^Package: ", metadata, flags=re.M)[1:]
+    if not names:
+        raise ValueError("missing OpenWrt package metadata")
+    missing = set()
+    for block in names:
+        name, _, fields = block.partition("\n")
+        if name not in selected or name in packages:
+            continue
+        abi = re.search(r"^ABI-Version: (\S+)$", fields.split("\n@@", 1)[0], re.M)
+        if abi and not name.startswith("kmod-"):
+            suffix = ("-" if name[-1].isdigit() else "") + abi[1]
+            if name + suffix in packages:
+                continue
+        missing.add(name)
+    if missing:
+        raise ValueError("sysupgrade is missing selected packages: " + ", ".join(sorted(missing)))
+
+
+def stage_images(directory, profile, firmware, package_list, *, unsquashfs, packageinfo):
+    files, records, _ = verify_images(directory, profile)
+    name = next(name for name in files if name.endswith(".manifest"))
+    sysupgrade = files[name.removesuffix(".manifest") + "-squashfs-sysupgrade.bin"]
+    packages = sysupgrade_packages(sysupgrade, profile, unsquashfs)
+    other_chip = next(chip for chip, _ in RADIOS.values() if chip != RADIOS[profile][0])
+    if f"kmod-{other_chip.lower()}" in packages:
+        raise ValueError(f"{profile} sysupgrade includes the other device's Wi-Fi driver")
+    expected = dict(line.split(" - ", 1) for line in files[name].read_text().splitlines() if line.strip())
+    mismatched = sorted(pkg for pkg, version in expected.items() if packages.get(pkg) != version)
+    if mismatched:
+        raise ValueError(f"{profile} sysupgrade APK versions differ from its build manifest: "
+                         + ", ".join(mismatched))
+    check_buildinfo(files["config.buildinfo"], packageinfo, packages)
+
     firmware.mkdir()
     package_list.mkdir()
+    staged_hashes = {}
     for name, path in sorted(files.items()):
-        shutil.copy2(path, firmware / name)
-    # Release assets share a filename namespace. Name the manifest by profile
-    # and omit common boot helper files that aren't part of the device release.
+        dest = firmware / name
+        if name.endswith(".manifest"):
+            dest.write_text("".join(f"{pkg} - {version}\n" for pkg, version in sorted(packages.items())))
+            staged_hashes[name] = digest(dest)
+        else:
+            shutil.copy2(path, dest)
+            staged_hashes[name] = records[path.name]
     (firmware / "sha256sums").write_text(
-        "".join(f"{records[path.name]} *{name}\n" for name, path in sorted(files.items()))
+        "".join(f"{sha256} *{name}\n" for name, sha256 in staged_hashes.items())
     )
     for name, contents in (
         ("packages.txt", (pkg for pkg in packages if pkg.startswith("luci-app-"))),
@@ -314,6 +380,8 @@ def main():
         if name == "stage-images":
             verify.add_argument("firmware", type=Path)
             verify.add_argument("package_list", type=Path)
+            verify.add_argument("--unsquashfs", required=True, type=Path)
+            verify.add_argument("--packageinfo", required=True, type=Path)
     args = parser.parse_args()
     try:
         if args.command == "contract":
@@ -327,10 +395,11 @@ def main():
         elif args.command == "verify-reuse":
             verify_reuse(args.source, args.contract, args.bundle)
         elif args.command == "stage-images":
-            stage_images(args.directory, args.profile, args.firmware, args.package_list)
+            stage_images(args.directory, args.profile, args.firmware, args.package_list,
+                         unsquashfs=args.unsquashfs, packageinfo=args.packageinfo)
         else:
             verify_images(args.directory, args.profile)
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (KeyError, OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         print(f"Filogic validation failed: {error}", file=sys.stderr)
         return 1
     return 0

@@ -570,7 +570,9 @@ jobs:
         run: |
           python3 sh/filogic-build.py verify-reuse "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" "$RUNNER_TEMP/mt7987-toolchain"
           python3 sh/filogic-build.py stage-images "$OPENWRT_PATH/bin/targets/mediatek/filogic" "$PROFILE" \
-            "$RUNNER_TEMP/filogic-firmware" "$RUNNER_TEMP/filogic-package-list"
+            "$RUNNER_TEMP/filogic-firmware" "$RUNNER_TEMP/filogic-package-list" \
+            --unsquashfs "$OPENWRT_PATH/staging_dir/host/bin/unsquashfs4" \
+            --packageinfo "$OPENWRT_PATH/tmp/.packageinfo"
 
       - name: Stage and validate IPQ ImageBuilder producer
         if: ${{ inputs.producer_validation }}

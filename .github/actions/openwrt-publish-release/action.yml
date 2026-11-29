@@ -123,7 +123,7 @@ runs:
           [ -f "$dir/packages-full.txt" ] || continue
           if [ "$full_package_heading_written" = false ]; then
             echo "" >> release-body.md
-            echo "### Full package list (from image manifest)" >> release-body.md
+            echo "### Full package list (from the firmware)" >> release-body.md
             full_package_heading_written=true
           fi
           DEVICE_NAME=$(basename "$dir" | sed 's/package-list-//')
