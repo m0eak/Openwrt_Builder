@@ -8,8 +8,12 @@ on:
         required: true
         type: string
       config_file:
-        description: Repository config file to move into openwrt/.config.
+        description: Repository config file to apply to openwrt/.config.
         required: true
+        type: string
+      source_config_file:
+        description: Optional source-tree defconfig applied before the repository config.
+        default: ""
         type: string
       extra_config_file:
         description: Optional repository config fragment appended after the base config.
@@ -26,6 +30,10 @@ on:
       repo_branch:
         description: OpenWrt source branch or tag.
         required: true
+        type: string
+      source_commit:
+        description: Exact OpenWrt commit passed from the MT7987 toolchain job.
+        default: ""
         type: string
       feeds_conf:
         description: Custom feeds.conf.default path in the repository.
@@ -71,6 +79,25 @@ on:
         description: Export and validate a standalone shared-build ImageBuilder bundle.
         default: false
         type: boolean
+      filogic_profile:
+        description: MT7987 device profile for toolchain compatibility and image checks.
+        default: ""
+        type: string
+      filogic_toolchain_producer:
+        description: Build and archive only MT7987 host tools and the cross toolchain.
+        default: false
+        type: boolean
+      filogic_toolchain_key:
+        description: Fingerprint of the MT7987 toolchain artifact to restore.
+        default: ""
+        type: string
+    outputs:
+      source_commit:
+        description: Checked-out OpenWrt source commit.
+        value: ${{ jobs.build.outputs.source_commit }}
+      filogic_toolchain_key:
+        description: Source, host and toolchain configuration fingerprint.
+        value: ${{ jobs.build.outputs.filogic_toolchain_key }}
 
 jobs:
   build:
@@ -79,6 +106,9 @@ jobs:
     # ubuntu-22.04 当前镜像 20260907.292 的 step6 hang / step7 gnu.org 超时已由脚本层 workaround
     # 规避（strip full-upgrade + automake 多源 fallback）。若仍不稳，plan B 是迁移 ubuntu-24.04。
     runs-on: ubuntu-22.04
+    outputs:
+      source_commit: ${{ steps.clone-source.outputs.source-commit }}
+      filogic_toolchain_key: ${{ steps.filogic-contract.outputs.key }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@main
@@ -242,8 +272,23 @@ jobs:
         id: clone-source
         shell: bash
         working-directory: /workdir
+        env:
+          REPO_URL: ${{ inputs.repo_url }}
+          REPO_BRANCH: ${{ inputs.repo_branch }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          FILOGIC_PROFILE: ${{ inputs.filogic_profile }}
+          FILOGIC_PRODUCER: ${{ inputs.filogic_toolchain_producer }}
         run: |
-          git clone -b "${{ inputs.repo_branch }}" "${{ inputs.repo_url }}" --single-branch --depth 1 openwrt
+          if [[ -n "$FILOGIC_PROFILE" && "$FILOGIC_PRODUCER" == false ]]; then
+            [[ "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ ]] || { echo "Missing producer source commit" >&2; exit 1; }
+            git init -q openwrt
+            git -C openwrt remote add origin "$REPO_URL"
+            git -C openwrt fetch --depth 1 origin "$SOURCE_COMMIT"
+            git -C openwrt checkout --detach FETCH_HEAD
+            test "$(git -C openwrt rev-parse HEAD)" = "$SOURCE_COMMIT"
+          else
+            git clone -b "$REPO_BRANCH" "$REPO_URL" --single-branch --depth 1 openwrt
+          fi
           ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
           git fetch --tags || true
@@ -254,6 +299,7 @@ jobs:
           echo "::endgroup::"
           echo "OPENWRT_PATH=$PWD" >> "$GITHUB_ENV"
           echo "openwrt-path=$PWD" >> "$GITHUB_OUTPUT"
+          echo "source-commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Update feeds and run custom script part 1
         shell: bash
@@ -282,6 +328,8 @@ jobs:
 
       - name: Apply custom config and run custom script part 2
         shell: bash
+        env:
+          SOURCE_CONFIG_FILE: ${{ inputs.source_config_file }}
         run: |
           [ -e "$GITHUB_WORKSPACE/${{ inputs.default_setting }}" ] && mv "$GITHUB_WORKSPACE/${{ inputs.default_setting }}" openwrt/package/default-settings-m0eak
           [ -d "$GITHUB_WORKSPACE/files" ] && mv "$GITHUB_WORKSPACE/files" openwrt/files
@@ -324,13 +372,19 @@ jobs:
               --baseline-dir .ipq-shared-baselines \
               --out .config
           else
-            [ -e "${{ inputs.config_file }}" ] && mv "${{ inputs.config_file }}" openwrt/.config
+            if [ -n "${SOURCE_CONFIG_FILE:-}" ]; then
+              cat "openwrt/$SOURCE_CONFIG_FILE" "${{ inputs.config_file }}" > openwrt/.config
+            else
+              [ -e "${{ inputs.config_file }}" ] && mv "${{ inputs.config_file }}" openwrt/.config
+            fi
             if [ -n "${{ inputs.extra_config_file }}" ] && [ -e "${{ inputs.extra_config_file }}" ]; then
               cat "${{ inputs.extra_config_file }}" >> openwrt/.config
             fi
             cd openwrt
-            chmod +x "$GITHUB_WORKSPACE/${{ inputs.diy_p2_sh }}"
-            "$GITHUB_WORKSPACE/${{ inputs.diy_p2_sh }}"
+            if [ -n "${{ inputs.diy_p2_sh }}" ]; then
+              chmod +x "$GITHUB_WORKSPACE/${{ inputs.diy_p2_sh }}"
+              "$GITHUB_WORKSPACE/${{ inputs.diy_p2_sh }}"
+            fi
           fi
           echo "::group::Pre-defconfig workspace snapshot"
           pwd
@@ -367,6 +421,56 @@ jobs:
           ./scripts/diffconfig.sh
           echo "::endgroup::"
 
+      - name: Check MT7987 source and toolchain configuration
+        id: filogic-contract
+        if: ${{ inputs.filogic_profile != '' }}
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.filogic_profile }}
+          PRODUCER: ${{ inputs.filogic_toolchain_producer }}
+          PRODUCER_KEY: ${{ inputs.filogic_toolchain_key }}
+        run: |
+          key=$(python3 sh/filogic-build.py contract "$OPENWRT_PATH" "$PROFILE" "$RUNNER_TEMP/mt7987.json")
+          if [[ "$PRODUCER" == false && "$key" != "$PRODUCER_KEY" ]]; then
+            echo "MT7987 source, host ABI or toolchain options differ from the producer" >&2
+            exit 1
+          fi
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "MT7987 toolchain key $key"
+
+      - name: Build and archive MT7987 host tools and toolchain
+        if: ${{ inputs.filogic_toolchain_producer && !inputs.producer_validation }}
+        shell: bash
+        run: |
+          python3 sh/filogic-build.py build-tools "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" --jobs "$(nproc)"
+          python3 sh/filogic-build.py pack "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" "$RUNNER_TEMP/mt7987-toolchain"
+
+      - name: Upload MT7987 toolchain artifact
+        if: ${{ inputs.filogic_toolchain_producer && !inputs.producer_validation }}
+        uses: actions/upload-artifact@main
+        with:
+          name: mt7987-toolchain-${{ github.run_id }}-${{ steps.filogic-contract.outputs.key }}
+          path: ${{ runner.temp }}/mt7987-toolchain/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Download MT7987 toolchain artifact
+        if: ${{ inputs.filogic_profile != '' && !inputs.filogic_toolchain_producer }}
+        uses: actions/download-artifact@main
+        with:
+          name: mt7987-toolchain-${{ github.run_id }}-${{ inputs.filogic_toolchain_key }}
+          path: ${{ runner.temp }}/mt7987-toolchain
+
+      - name: Restore MT7987 host tools and toolchain
+        if: ${{ inputs.filogic_profile != '' && !inputs.filogic_toolchain_producer }}
+        shell: bash
+        env:
+          PRODUCER_KEY: ${{ inputs.filogic_toolchain_key }}
+        run: |
+          python3 sh/filogic-build.py restore "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" \
+            "$RUNNER_TEMP/mt7987-toolchain" "$PRODUCER_KEY"
+
       - name: Audit shared normalized package intent
         if: ${{ inputs.shared_build }}
         shell: bash
@@ -386,6 +490,7 @@ jobs:
 
       - name: Fingerprint shared cache inputs
         id: cache-input
+        if: ${{ inputs.filogic_profile == '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -431,13 +536,14 @@ jobs:
 
       - name: Cache toolchain
         uses: HiGarfield/cachewrtbuild@main
-        if: ${{ inputs.cache_toolchain != 'false' }}
+        if: ${{ inputs.cache_toolchain != 'false' && inputs.filogic_profile == '' }}
         with:
           ccache: true
           mixkey: ${{ github.workflow }}-${{ inputs.workflow_name }}-${{ hashFiles(inputs.config_file, '**/scripts-part*.sh') }}-${{ steps.cache-input.outputs.fingerprint }}
           prefix: ${{ steps.clone-source.outputs.openwrt-path }}
 
       - name: Download packages
+        if: ${{ !inputs.filogic_toolchain_producer }}
         shell: bash
         run: |
           cd openwrt
@@ -449,11 +555,22 @@ jobs:
           find dl -size -1024c -exec rm -f {} \;
 
       - name: Compile firmware
+        if: ${{ !inputs.filogic_toolchain_producer }}
         shell: bash
         run: |
           cd openwrt
           echo "Compiling with $(nproc) threads..."
           make -j"$(expr "$(nproc)" + 1)" || make -j1 V=s
+
+      - name: Verify MT7987 toolchain reuse and firmware
+        if: ${{ inputs.filogic_profile != '' && !inputs.filogic_toolchain_producer }}
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.filogic_profile }}
+        run: |
+          python3 sh/filogic-build.py verify-reuse "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" "$RUNNER_TEMP/mt7987-toolchain"
+          python3 sh/filogic-build.py stage-images "$OPENWRT_PATH/bin/targets/mediatek/filogic" "$PROFILE" \
+            "$RUNNER_TEMP/filogic-firmware" "$RUNNER_TEMP/filogic-package-list"
 
       - name: Stage and validate IPQ ImageBuilder producer
         if: ${{ inputs.producer_validation }}
@@ -571,7 +688,7 @@ jobs:
           overwrite: true
 
       - name: Remove temporary build files
-        if: success()
+        if: ${{ success() && !inputs.filogic_toolchain_producer }}
         shell: bash
         run: |
           cd openwrt
@@ -579,9 +696,15 @@ jobs:
 
       - name: Organize firmware files
         id: organize
-        if: ${{ !inputs.producer_validation }}
+        if: ${{ !inputs.producer_validation && !inputs.filogic_toolchain_producer }}
         shell: bash
+        env:
+          FILOGIC_PROFILE: ${{ inputs.filogic_profile }}
         run: |
+          if [ -n "$FILOGIC_PROFILE" ]; then
+            echo "firmware-path=$RUNNER_TEMP/filogic-firmware" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           cd openwrt/bin/targets/*/*
           rm -rf packages
           if ${{ inputs.shared_build }}; then
@@ -620,7 +743,7 @@ jobs:
           done
 
       - name: Extract LuCI package list from final build config
-        if: ${{ !inputs.shared_build }}
+        if: ${{ !inputs.shared_build && !inputs.filogic_toolchain_producer && inputs.filogic_profile == '' }}
         shell: bash
         run: |
           CONFIG_BUILDINFO="${{ steps.organize.outputs.firmware-path }}/config.buildinfo"
@@ -646,10 +769,11 @@ jobs:
 
       - name: Upload package list artifact
         uses: actions/upload-artifact@main
-        if: ${{ !inputs.shared_build && !inputs.producer_validation }}
+        if: ${{ !inputs.shared_build && !inputs.producer_validation && !inputs.filogic_toolchain_producer }}
         with:
           name: package-list-${{ inputs.device }}
-          path: ${{ github.workspace }}/packages.txt
+          path: ${{ inputs.filogic_profile != '' && format('{0}/filogic-package-list/', runner.temp) || format('{0}/packages.txt', github.workspace) }}
+          if-no-files-found: ${{ inputs.filogic_profile != '' && 'error' || 'warn' }}
 
       - name: Upload AXT package list artifact (shared)
         if: ${{ inputs.shared_build && !inputs.producer_validation }}
@@ -666,11 +790,12 @@ jobs:
           path: ${{ github.workspace }}/all-artifacts/package-list-JDC-AX6600/*
 
       - name: Upload firmware artifact
-        if: ${{ !inputs.shared_build && !inputs.producer_validation }}
+        if: ${{ !inputs.shared_build && !inputs.producer_validation && !inputs.filogic_toolchain_producer }}
         uses: actions/upload-artifact@main
         with:
           name: firmware-${{ inputs.device }}
           path: ${{ steps.organize.outputs.firmware-path }}
+          if-no-files-found: ${{ inputs.filogic_profile != '' && 'error' || 'warn' }}
 
       - name: Upload AXT firmware artifact (shared)
         if: ${{ inputs.shared_build && !inputs.producer_validation }}

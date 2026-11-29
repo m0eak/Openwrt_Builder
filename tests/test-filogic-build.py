@@ -1,0 +1,193 @@
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE = "glinet_gl-mt3600be"
+
+
+def load_helper():
+    path = ROOT / "sh/filogic-build.py"
+    spec = importlib.util.spec_from_file_location("filogic_build", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@unittest.skipIf(yaml is None, "PyYAML not available")
+class WorkflowContractTests(unittest.TestCase):
+    def test_source_and_toolchain_come_from_the_same_producer(self):
+        workflows = ROOT / ".github/workflows"
+        workflow = yaml.safe_load((workflows / "Build filogic.yml").read_text())
+        reusable = yaml.safe_load((workflows / "_openwrt-build-device.yml").read_text())
+        triggers = workflow[True]
+        self.assertEqual(set(triggers), {"schedule", "workflow_dispatch"})
+        self.assertEqual(
+            triggers["workflow_dispatch"]["inputs"]["validation_only"]["default"], False
+        )
+        jobs = workflow["jobs"]
+        self.assertTrue({"producer", "image", "mt5000", "publish_release"} <= jobs.keys())
+        producer, image, mt5000 = (jobs[name] for name in ("producer", "image", "mt5000"))
+        self.assertEqual(image["needs"], "producer")
+        self.assertTrue(producer["with"]["filogic_toolchain_producer"])
+        for output in ("source_commit", "filogic_toolchain_key"):
+            self.assertIn(output, reusable[True]["workflow_call"]["outputs"])
+            self.assertEqual(image["with"][output], "${{ needs.producer.outputs." + output + " }}")
+            self.assertNotIn(output, mt5000["with"])
+        for option in ("repo_url", "repo_branch"):
+            self.assertEqual(image["with"][option], producer["with"][option])
+        self.assertEqual(
+            {entry["profile"] for entry in image["strategy"]["matrix"]["include"]},
+            {"tenda_be12-pro", PROFILE},
+        )
+        self.assertEqual(mt5000["if"], "${{ !inputs.validation_only }}")
+        self.assertEqual(jobs["publish_release"]["if"], "${{ success() && !inputs.validation_only }}")
+        self.assertEqual(set(jobs["publish_release"]["needs"]), {"image", "mt5000"})
+        steps = {step["name"]: step for step in reusable["jobs"]["build"]["steps"]}
+        upload = steps["Upload MT7987 toolchain artifact"]["with"]
+        download = steps["Download MT7987 toolchain artifact"]["with"]
+        self.assertEqual(upload["path"].rstrip("/"), download["path"])
+        self.assertEqual(
+            upload["name"].replace("steps.filogic-contract.outputs.key", "inputs.filogic_toolchain_key"),
+            download["name"],
+        )
+        self.assertIn("inputs.filogic_profile == ''", steps["Cache toolchain"]["if"])
+        self.assertIn("build-tools", steps["Build and archive MT7987 host tools and toolchain"]["run"])
+        self.assertIn("stage-images", steps["Verify MT7987 toolchain reuse and firmware"]["run"])
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_rejects_wrong_radio_and_build_all(self):
+        helper = load_helper()
+        config = {
+            "TARGET_BOARD": '"mediatek"',
+            "TARGET_SUBTARGET": '"filogic"',
+            "TARGET_ARCH_PACKAGES": '"aarch64_cortex-a53"',
+            "TARGET_DEVICE_mediatek_filogic_DEVICE_glinet_gl-mt3600be": "y",
+            "TARGET_ROOTFS_INITRAMFS": "y",
+            "TARGET_ROOTFS_SQUASHFS": "y",
+            "JSON_OVERVIEW_IMAGE_INFO": "y",
+            "USE_APK": "y",
+            "MTK_WIFI7_CHIP_MT7993": "y",
+            "MTK_WIFI7_SKU_TYPE": '"BE3600"',
+            "first_card_name": '"MT7993"',
+            "PACKAGE_kmod-mt7993": "y",
+        } | {"PACKAGE_" + name: "y" for name in (
+            "luci", "luci-app-mtwifi-cfg", "luci-app-wifischedule", "wifischedule",
+            "luci-app-ttyd", "ttyd",
+        )}
+        helper.audit_config(config, PROFILE)
+        for option, value in (
+            ("first_card_name", '"MT7992"'),
+            ("PACKAGE_kmod-mt7992", "y"),
+            ("USE_APK", "n"),
+            ("ALL_KMODS", "y"),
+            ("PACKAGE_luci-app-wifischedule", "m"),
+        ):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                helper.audit_config(config | {option: value}, PROFILE)
+
+
+class ToolchainRestoreTests(unittest.TestCase):
+    def test_rejects_mismatched_contract_and_corrupt_archive_before_extraction(self):
+        helper = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            bundle = source / "bundle"
+            bundle.mkdir()
+            contract = source / "contract.json"
+            contract.write_text('{"source": "consumer"}')
+            producer = bundle / "contract.json"
+            producer.write_text('{"source": "producer"}')
+            key = hashlib.sha256(producer.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "configuration differs"):
+                helper.restore_tools(source, contract, bundle, key)
+            contract.write_bytes(producer.read_bytes())
+            (bundle / "staging.tar.zst").write_bytes(b"corrupt")
+            (bundle / "sha256").write_text(hashlib.sha256(b"original archive").hexdigest())
+            with self.assertRaisesRegex(ValueError, "archive checksum mismatch"):
+                helper.restore_tools(source, contract, bundle, key)
+            self.assertFalse((source / "staging_dir").exists())
+
+
+class ImageTests(unittest.TestCase):
+    def make_output(self, directory, *, generic_manifest):
+        target = "openwrt-mediatek-filogic"
+        prefix = f"{target}-{PROFILE}"
+        manifest = (target if generic_manifest else prefix) + ".manifest"
+        records = {}
+
+        def write(name, content):
+            (directory / name).write_bytes(content)
+            records[name] = hashlib.sha256(content).hexdigest()
+
+        write(manifest, b"kmod-mt7993 - 1\nluci - 1\nluci-app-mtwifi-cfg - 1\n"
+              b"luci-app-ttyd - 1\nttyd - 1\nluci-app-wifischedule - 1\nwifischedule - 1\n")
+        images = []
+        for suffix, kind, filesystem in (
+            ("initramfs-kernel.bin", "kernel", "initramfs"),
+            ("squashfs-sysupgrade.bin", "sysupgrade", "squashfs"),
+        ):
+            name = f"{prefix}-{suffix}"
+            write(name, suffix.encode())
+            images.append({"name": name, "sha256": records[name], "type": kind,
+                           "filesystem": filesystem})
+        profiles = {"target": "mediatek/filogic", "arch_packages": "aarch64_cortex-a53",
+                    "profiles": {PROFILE: {"image_prefix": prefix, "images": images}}}
+        write("profiles.json", json.dumps(profiles).encode())
+        for name in ("config.buildinfo", "feeds.buildinfo", "version.buildinfo"):
+            write(name, b"build metadata")
+        write("mt7987-ram-comb-bl2.bin", b"common helper")
+        (directory / "sha256sums").write_text(
+            "".join(f"{digest} *{name}\n" for name, digest in records.items())
+        )
+        return prefix, manifest, images
+
+    def test_single_device_manifests_validate_and_stage_with_unique_names(self):
+        helper = load_helper()
+        for generic in (True, False):
+            with self.subTest(generic=generic), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp) / "input"
+                directory.mkdir()
+                prefix, original, _ = self.make_output(directory, generic_manifest=generic)
+                firmware, package_list = Path(tmp) / "firmware", Path(tmp) / "package-list"
+                helper.stage_images(directory, PROFILE, firmware, package_list)
+                self.assertTrue((directory / original).is_file())
+                self.assertTrue((firmware / f"{prefix}.manifest").is_file())
+                self.assertFalse((firmware / "mt7987-ram-comb-bl2.bin").exists())
+                summed = {
+                    line.split()[1].removeprefix("*")
+                    for line in (firmware / "sha256sums").read_text().splitlines()
+                }
+                self.assertEqual(summed, {path.name for path in firmware.iterdir()} - {"sha256sums"})
+                helper.verify_images(firmware, PROFILE)
+                self.assertEqual((package_list / "packages.txt").read_text().splitlines(), [
+                    "luci-app-mtwifi-cfg", "luci-app-ttyd", "luci-app-wifischedule",
+                ])
+                self.assertIn("kmod-mt7993", (package_list / "packages-full.txt").read_text().splitlines())
+
+    def test_bad_checksum_or_missing_advertised_image_fails(self):
+        helper = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            _, _, images = self.make_output(directory, generic_manifest=True)
+            image = directory / images[0]["name"]
+            image.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                helper.verify_images(directory, PROFILE)
+            image.unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                helper.verify_images(directory, PROFILE)
+
+
+if __name__ == "__main__":
+    unittest.main()

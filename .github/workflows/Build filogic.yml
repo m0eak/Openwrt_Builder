@@ -9,42 +9,78 @@ on:
         description: '是否编译 docker'
         required: false
         default: 'false'
+      validation_only:
+        description: '仅验证 MT7987 共享构建与设备产物'
+        type: boolean
+        default: false
 
 jobs:
-  build:
+  producer:
+    name: 构建 MT7987 宿主工具与交叉编译器
+    uses: ./.github/workflows/_openwrt-build-device.yml
+    with:
+      device: MT7987
+      workflow_name: MT7987
+      repo_url: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+      repo_branch: 25.12-dev-wifi7
+      source_config_file: defconfig/low-mem-512m/mt7987-mt7993-be3600.config
+      config_file: ./config/mt3600be.config
+      diy_p2_sh: ''
+      install_automake_117: true
+      filogic_profile: glinet_gl-mt3600be
+      filogic_toolchain_producer: true
+
+  image:
     name: 编译 ${{ matrix.device }}
+    needs: producer
     strategy:
       fail-fast: false
       matrix:
         include:
-          - device: GL-MT5000
-            repo_url: https://github.com/GLiNet-Tech/openwrt.git
-            repo_branch: mt5000
-            config_file: ./config/mt5000.config
-            workflow_name: GL-MT5000
-            sonic_fullcone: true
           - device: Tenda-BE12PRO
-            repo_url: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
-            repo_branch: 25.12-dev-wifi7
+            profile: tenda_be12-pro
             config_file: ./config/be12pro.config
-            workflow_name: Tenda-BE12PRO
-            sonic_fullcone: false
+            source_config_file: ''
+            diy_p2_sh: ./sh/scripts-part2.sh
+          - device: GL-MT3600BE
+            profile: glinet_gl-mt3600be
+            config_file: ./config/mt3600be.config
+            source_config_file: defconfig/low-mem-512m/mt7987-mt7993-be3600.config
+            diy_p2_sh: ''
     uses: ./.github/workflows/_openwrt-build-device.yml
     with:
       device: ${{ matrix.device }}
       config_file: ${{ matrix.config_file }}
-      workflow_name: ${{ matrix.workflow_name }}
-      repo_url: ${{ matrix.repo_url }}
-      repo_branch: ${{ matrix.repo_branch }}
+      source_config_file: ${{ matrix.source_config_file }}
+      diy_p2_sh: ${{ matrix.diy_p2_sh }}
+      workflow_name: ${{ matrix.device }}
+      repo_url: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+      repo_branch: 25.12-dev-wifi7
+      source_commit: ${{ needs.producer.outputs.source_commit }}
+      filogic_toolchain_key: ${{ needs.producer.outputs.filogic_toolchain_key }}
+      filogic_profile: ${{ matrix.profile }}
       install_automake_117: true
-      sonic_fullcone: ${{ matrix.sonic_fullcone }}
+      extra_config_file: ${{ matrix.profile == 'tenda_be12-pro' && github.event.inputs.docker == 'true' && './config/docker.config' || '' }}
+
+  mt5000:
+    name: 编译 GL-MT5000
+    if: ${{ !inputs.validation_only }}
+    uses: ./.github/workflows/_openwrt-build-device.yml
+    with:
+      device: GL-MT5000
+      config_file: ./config/mt5000.config
+      workflow_name: GL-MT5000
+      repo_url: https://github.com/GLiNet-Tech/openwrt.git
+      repo_branch: mt5000
+      install_automake_117: true
+      sonic_fullcone: true
       extra_config_file: ${{ github.event.inputs.docker == 'true' && './config/docker.config' || '' }}
 
   publish_release:
     name: 合并并发布固件
-    needs: build
+    needs: [image, mt5000]
     runs-on: ubuntu-22.04
-    if: success()
+    if: ${{ success() && !inputs.validation_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@main
@@ -53,13 +89,16 @@ jobs:
         uses: ./.github/actions/openwrt-publish-release
         with:
           release-tag-prefix: filogic
+          artifact-pattern: '{firmware,package-list}-*'
           release-files: |
-            all-artifacts/firmware-*/*.manifest
-            all-artifacts/firmware-*/*sysupgrade.bin
-            all-artifacts/firmware-*/*factory.bin
-            all-artifacts/firmware-*/*initramfs-kernel.bin
-            all-artifacts/firmware-*/*-version.buildinfo
-            all-artifacts/firmware-*/*-sha256sums
-            all-artifacts/firmware-*/*-profiles.json
-            all-artifacts/firmware-*/*-config.buildinfo
-            all-artifacts/firmware-*/*-feeds.buildinfo
+            all-artifacts/firmware-GL-MT3600BE/*
+            all-artifacts/firmware-Tenda-BE12PRO/*
+            all-artifacts/firmware-GL-MT5000/*.manifest
+            all-artifacts/firmware-GL-MT5000/*sysupgrade.bin
+            all-artifacts/firmware-GL-MT5000/*factory.bin
+            all-artifacts/firmware-GL-MT5000/*initramfs-kernel.bin
+            all-artifacts/firmware-GL-MT5000/*-version.buildinfo
+            all-artifacts/firmware-GL-MT5000/*-sha256sums
+            all-artifacts/firmware-GL-MT5000/*-profiles.json
+            all-artifacts/firmware-GL-MT5000/*-config.buildinfo
+            all-artifacts/firmware-GL-MT5000/*-feeds.buildinfo
