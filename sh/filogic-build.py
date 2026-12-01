@@ -15,6 +15,13 @@ import tempfile
 
 RADIOS = {"glinet_gl-mt3600be": ("MT7993", "BE3600"), "tenda_be12-pro": ("MT7992", "BE7200")}
 MT3600BE_PACKAGES = {"luci-app-ttyd", "ttyd", "luci-app-wifischedule", "wifischedule"}
+MT3600BE_CUSTOM_PACKAGES = {
+    "easytier",
+    "fancontrol",
+    "luci-app-easytier",
+    "luci-app-fancontrol",
+    "luci-app-passwall2",
+}
 MAKE_VARS = (
     "TOOLCHAIN_DIR_NAME", "TARGET_CROSS", "GCCV", "REAL_GNU_TARGET_NAME",
     "TARGET_CFLAGS", "TARGET_LDFLAGS", "HOST_CFLAGS", "HOST_LDFLAGS", "tools_enabled",
@@ -33,10 +40,14 @@ def digest(path):
     return result.hexdigest()
 
 
-def required_packages(profile):
+def required_packages(profile, *, include_custom=False):
     chip, _ = RADIOS[profile]
     packages = {"luci", "luci-app-mtwifi-cfg", f"kmod-{chip.lower()}"}
-    return packages | MT3600BE_PACKAGES if chip == "MT7993" else packages
+    if chip == "MT7993":
+        packages |= MT3600BE_PACKAGES
+        if include_custom:
+            packages |= MT3600BE_CUSTOM_PACKAGES
+    return packages
 
 
 def audit_config(config, profile):
@@ -260,7 +271,7 @@ def verify_images(directory, profile):
         raise ValueError(f"expected one manifest for {profile}, found {sorted(manifests)}")
     manifest = verify_file(manifests.pop())
     packages = {line.split()[0] for line in manifest.read_text().splitlines() if line.strip()}
-    missing = required_packages(profile) - packages
+    missing = required_packages(profile, include_custom=True) - packages
     if missing:
         raise ValueError(f"{profile} manifest is missing {', '.join(sorted(missing))}")
     other_chip = next(other for other, _ in RADIOS.values() if other != RADIOS[profile][0])

@@ -46,7 +46,7 @@ jobs:
             profile: glinet_gl-mt3600be
             config_file: ./config/mt3600be.config
             source_config_file: defconfig/low-mem-512m/mt7987-mt7993-be3600.config
-            diy_p2_sh: ''
+            diy_p2_sh: ./sh/scripts-part2.sh
     uses: ./.github/workflows/_openwrt-build-device.yml
     with:
       device: ${{ matrix.device }}

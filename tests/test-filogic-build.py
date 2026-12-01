@@ -51,6 +51,12 @@ class WorkflowContractTests(unittest.TestCase):
             {entry["profile"] for entry in image["strategy"]["matrix"]["include"]},
             {"tenda_be12-pro", PROFILE},
         )
+        self.assertEqual(producer["with"]["diy_p2_sh"], "")
+        mt3600be_entry = next(
+            entry for entry in image["strategy"]["matrix"]["include"]
+            if entry["profile"] == PROFILE
+        )
+        self.assertEqual(mt3600be_entry["diy_p2_sh"], "./sh/scripts-part2.sh")
         self.assertEqual(mt5000["if"], "${{ !inputs.validation_only }}")
         self.assertEqual(jobs["publish_release"]["if"], "${{ success() && !inputs.validation_only }}")
         self.assertEqual(set(jobs["publish_release"]["needs"]), {"image", "mt5000"})
@@ -166,7 +172,9 @@ class ImageTests(unittest.TestCase):
             records[name] = hashlib.sha256(content).hexdigest()
 
         write(manifest, b"kmod-mt7993 - 1\nluci - 1\nluci-app-mtwifi-cfg - 1\n"
-              b"luci-app-ttyd - 1\nttyd - 1\nluci-app-wifischedule - 1\nwifischedule - 1\n")
+              b"luci-app-ttyd - 1\nttyd - 1\nluci-app-wifischedule - 1\nwifischedule - 1\n"
+              b"easytier - 1\nfancontrol - 1\nluci-app-easytier - 1\n"
+              b"luci-app-fancontrol - 1\nluci-app-passwall2 - 1\n")
         images = []
         for suffix, kind, filesystem in (
             ("initramfs-kernel.bin", "kernel", "initramfs"),
@@ -213,11 +221,36 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(summed, {path.name for path in firmware.iterdir()} - {"sha256sums"})
                 helper.verify_images(firmware, PROFILE)
                 self.assertEqual((package_list / "packages.txt").read_text().splitlines(), [
-                    "luci-app-mtwifi-cfg", "luci-app-ttyd", "luci-app-wifischedule",
+                    "luci-app-easytier", "luci-app-fancontrol", "luci-app-mtwifi-cfg",
+                    "luci-app-passwall2", "luci-app-ttyd", "luci-app-wifischedule",
                 ])
                 self.assertEqual((package_list / "packages-full.txt").read_text().splitlines(),
                                  sorted(installed))
                 self.assertIn("kmod-hwmon-pwmfan - 1", (firmware / f"{prefix}.manifest").read_text())
+                for pkg in ("luci-app-passwall2", "easytier", "fancontrol"):
+                    with self.subTest(missing_custom=pkg):
+                        bad_dir = Path(tmp) / f"missing-{pkg}"
+                        bad_dir.mkdir()
+                        self.make_output(bad_dir, generic_manifest=False)
+                        bad_manifest = bad_dir / f"{prefix}.manifest"
+                        bad_manifest.write_text(
+                            "".join(
+                                line for line in bad_manifest.read_text().splitlines(keepends=True)
+                                if line.split()[0] != pkg
+                            )
+                        )
+                        bad_sha = hashlib.sha256(bad_manifest.read_bytes()).hexdigest()
+                        bad_sums = bad_dir / "sha256sums"
+                        bad_sums.write_text(
+                            "".join(
+                                f"{bad_sha} *{prefix}.manifest\n"
+                                if line.endswith(f"*{prefix}.manifest")
+                                else line + "\n"
+                                for line in bad_sums.read_text().splitlines()
+                            )
+                        )
+                        with self.assertRaisesRegex(ValueError, pkg):
+                            helper.verify_images(bad_dir, PROFILE)
                 with mock.patch.object(helper, "sysupgrade_packages",
                                        return_value=installed | {"ttyd": "wrong-version"}):
                     with self.assertRaisesRegex(ValueError, "sysupgrade APK versions.*ttyd"):

@@ -73,6 +73,210 @@ PY
     echo "已启用 AXT-1800/JDC-AX6600 board-aware 默认 IP (config_generate)"
 }
 
+validate_golang_min_version() {
+    local makefile="$1"
+    local min_major="${2:-1}"
+    local min_minor="${3:-27}"
+    local go_major_minor go_patch go_major go_minor
+
+    if [[ ! -f "$makefile" ]]; then
+        echo "错误: 找不到 golang Makefile: $makefile" >&2
+        return 1
+    fi
+
+    go_major_minor=$(sed -n 's/^[[:space:]]*GO_VERSION_MAJOR_MINOR[[:space:]]*:=[[:space:]]*\([0-9]\+\.[0-9]\+\).*/\1/p' "$makefile" | head -n 1)
+    go_patch=$(sed -n 's/^[[:space:]]*GO_VERSION_PATCH[[:space:]]*:=[[:space:]]*\([0-9]\+\).*/\1/p' "$makefile" | head -n 1)
+
+    if [[ -z "$go_major_minor" ]]; then
+        echo "错误: 无法从 $makefile 提取 GO_VERSION_MAJOR_MINOR" >&2
+        return 1
+    fi
+
+    go_major=${go_major_minor%.*}
+    go_minor=${go_major_minor#*.}
+    go_patch=${go_patch:-0}
+
+    if (( go_major > min_major )) || (( go_major == min_major && go_minor >= min_minor )); then
+        echo "golang feed 版本校验通过: ${go_major}.${go_minor}.${go_patch} (>= ${min_major}.${min_minor}) [Makefile: $makefile]"
+        return 0
+    fi
+
+    echo "错误: golang feed 版本 ${go_major}.${go_minor}.${go_patch} 低于要求 ${min_major}.${min_minor} (xray-core 需要 go >= ${min_major}.${min_minor})" >&2
+    return 1
+}
+
+install_sbwml_golang_27_feed() {
+    local golang_feed_repo="https://github.com/sbwml/packages_lang_golang"
+    local golang_feed_branch="27.x"
+    local golang_feed_dir="feeds/packages/lang/golang"
+    local golang_makefile=""
+    local candidate
+
+    rm -rf "$golang_feed_dir" || { echo "错误: 删除 $golang_feed_dir 失败" >&2; return 1; }
+    echo "删除golang"
+
+    git clone --depth 1 -b "$golang_feed_branch" "$golang_feed_repo" "$golang_feed_dir" \
+        || { echo "错误: 克隆 golang feed 失败 (repo=$golang_feed_repo branch=$golang_feed_branch)" >&2; return 1; }
+    echo "golang feed 克隆完成: $golang_feed_branch"
+
+    # 校验 feed 声明的 Go 版本：Makefile 可能位于 golang/Makefile（sbwml 27.x 实际布局），
+    # 也可能直接位于 feed 根目录，两种布局都兼容。
+    for candidate in "$golang_feed_dir/golang/Makefile" "$golang_feed_dir/Makefile"; do
+        if [[ -f "$candidate" ]]; then
+            golang_makefile="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$golang_makefile" ]]; then
+        echo "错误: 在 $golang_feed_dir 中找不到 golang Makefile (已检查 golang/Makefile 与 Makefile)" >&2
+        ls -l "$golang_feed_dir" 2>/dev/null
+        return 1
+    fi
+
+    validate_golang_min_version "$golang_makefile" 1 27
+}
+
+patch_mt3600be_fan_cooling_levels() {
+    local dts="target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
+    python3 - "$dts" <<'PY'
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+levels = [0] + [36] * 36 + list(range(37, 256))
+assert len(levels) == 256
+line = f"\tcooling-levels = <{' '.join(map(str, levels))}>;"
+
+try:
+    if not path.is_file():
+        raise ValueError(f"目标 DTS 文件不存在: {path}")
+    text = path.read_text()
+    if "GL-MT3600BE" not in text:
+        raise ValueError(f"目标 DTS 文件不包含 GL-MT3600BE 标识: {path}")
+
+    blocks = list(re.finditer(r"(&fan\s*\{)(.*?)(\n\};)", text, re.S))
+    if len(blocks) != 1:
+        raise ValueError(f"DTS 中 &fan 节点数量异常 ({len(blocks)}): {path}")
+
+    block = blocks[0]
+    prefix, body, suffix = block.group(1), block.group(2), block.group(3)
+    if re.search(r"^[ \t]*cooling-levels\b", body, re.M):
+        if body.count(line) == 1:
+            sys.exit(0)
+        new_body, replacements = re.subn(
+            r"^[ \t]*cooling-levels\s*=\s*<[^>]*>;",
+            line,
+            body,
+            flags=re.M,
+        )
+        if replacements != 1:
+            raise ValueError(f"&fan 节点中 cooling-levels 数量异常 ({replacements})")
+    else:
+        status_anchor = '\tstatus = "okay";'
+        if body.count(status_anchor) != 1:
+            raise ValueError('&fan 节点中 status = "okay"; 锚点缺失或重复')
+        new_body = body.replace(status_anchor, f"{status_anchor}\n{line}")
+
+    updated = text[:block.start()] + prefix + new_body + suffix + text[block.end():]
+    if updated.count(line) != 1:
+        raise ValueError("更新后 DTS cooling-levels 校验失败")
+
+    fd, temporary = tempfile.mkstemp(prefix=".mt3600be_dts.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as output:
+            os.fchmod(output.fileno(), stat.S_IMODE(path.stat().st_mode))
+            output.write(updated)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+    verify_text = path.read_text()
+    if verify_text.count(line) != 1:
+        raise ValueError("落盘后 DTS cooling-levels 校验失败")
+except (OSError, ValueError) as exc:
+    print(f"错误: MT3600BE DTS cooling-levels 修改失败: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+    [ "$?" -eq 0 ] || return 1
+    echo "已为 MT3600BE DTS (&fan) 配置 256 级 cooling-levels"
+}
+
+ensure_mt3600be_golang_127() {
+    local golang_dir="feeds/packages/lang/golang"
+    local values_mk="$golang_dir/golang-values.mk"
+    local go127_mk="$golang_dir/golang1.27/Makefile"
+    local default_ver default_major default_minor
+
+    if [[ -f "$values_mk" ]]; then
+        default_ver=$(sed -n 's/^[[:space:]]*GO_DEFAULT_VERSION[[:space:]]*:=[[:space:]]*\([0-9]\+\.[0-9]\+\).*/\1/p' "$values_mk" | head -n 1)
+        if [[ -z "$default_ver" ]]; then
+            echo "错误: 无法从 $values_mk 提取 GO_DEFAULT_VERSION" >&2
+            return 1
+        fi
+        default_major=${default_ver%.*}
+        default_minor=${default_ver#*.}
+
+        if (( default_major > 1 )) || (( default_major == 1 && default_minor >= 27 )); then
+            local active_mk="$golang_dir/golang${default_ver}/Makefile"
+            validate_golang_min_version "$active_mk" 1 27 || return 1
+            echo "MT3600BE 默认 Go 版本已满足要求: $default_ver ($active_mk)"
+            return 0
+        fi
+
+        if [[ -f "$go127_mk" ]]; then
+            validate_golang_min_version "$go127_mk" 1 27 || return 1
+            python3 - "$values_mk" <<'PY'
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    text = path.read_text()
+    updated, count = re.subn(
+        r"^([ \t]*GO_DEFAULT_VERSION[ \t]*:=)[ \t]*[0-9]+\.[0-9]+([ \t]*)$",
+        r"\g<1>1.27\g<2>",
+        text,
+        flags=re.M,
+    )
+    if count != 1:
+        raise ValueError(f"golang-values.mk 中 GO_DEFAULT_VERSION 匹配次数异常 ({count})")
+    fd, temporary = tempfile.mkstemp(prefix=".golang_values.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as output:
+            os.fchmod(output.fileno(), stat.S_IMODE(path.stat().st_mode))
+            output.write(updated)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    if not re.search(r"^[ \t]*GO_DEFAULT_VERSION[ \t]*:=[ \t]*1\.27[ \t]*$", path.read_text(), re.M):
+        raise ValueError("落盘后 GO_DEFAULT_VERSION:=1.27 校验失败")
+except (OSError, ValueError) as exc:
+    print(f"错误: 更新 golang-values.mk 失败: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+            [ "$?" -eq 0 ] || return 1
+            if [[ -f "$golang_dir/golang/Makefile" ]]; then
+                touch "$golang_dir/golang/Makefile" || return 1
+            fi
+            echo "MT3600BE 默认 Go 版本切换为 1.27 ($go127_mk)"
+            return 0
+        fi
+    fi
+
+    echo "未检测到带 golang1.27 的 golang-values.mk 布局，回退克隆 sbwml golang 27.x feed..."
+    install_sbwml_golang_27_feed || return 1
+}
+
 # --- 根据 WORKFLOW_NAME 执行不同的逻辑 ---
 
 # --- 逻辑块 1: 处理 AXT-1800 和 JDC-AX6600 ---
@@ -92,51 +296,7 @@ if [[ "$WORKFLOW_NAME" == "AXT-1800" || "$WORKFLOW_NAME" == "JDC-AX6600" || "$WO
     # 更新Golang版本：libwrt 25.12.5 自带 go 1.26.4，而 xray-core v26.9.x 的 go.mod
     # 要求 go >= 1.27（GOTOOLCHAIN=local 不允许自动下载工具链），启用 sbwml golang
     # feed 替换，27.x 分支 = Go 1.27.1（openwrt master 同代版本）
-    GOLANG_FEED_REPO="https://github.com/sbwml/packages_lang_golang"
-    GOLANG_FEED_BRANCH="27.x"
-    GOLANG_FEED_DIR="feeds/packages/lang/golang"
-    MIN_GO_MAJOR=1
-    MIN_GO_MINOR=27
-
-    rm -rf "$GOLANG_FEED_DIR" || { echo "错误: 删除 $GOLANG_FEED_DIR 失败"; exit 1; }
-    echo "删除golang"
-
-    git clone --depth 1 -b "$GOLANG_FEED_BRANCH" "$GOLANG_FEED_REPO" "$GOLANG_FEED_DIR" \
-        || { echo "错误: 克隆 golang feed 失败 (repo=$GOLANG_FEED_REPO branch=$GOLANG_FEED_BRANCH)"; exit 1; }
-    echo "golang feed 克隆完成: $GOLANG_FEED_BRANCH"
-
-    # 校验 feed 声明的 Go 版本：Makefile 可能位于 golang/Makefile（sbwml 27.x 实际布局），
-    # 也可能直接位于 feed 根目录，两种布局都兼容。
-    GOLANG_MAKEFILE=""
-    for candidate in "$GOLANG_FEED_DIR/golang/Makefile" "$GOLANG_FEED_DIR/Makefile"; do
-        if [[ -f "$candidate" ]]; then
-            GOLANG_MAKEFILE="$candidate"
-            break
-        fi
-    done
-    if [[ -z "$GOLANG_MAKEFILE" ]]; then
-        echo "错误: 在 $GOLANG_FEED_DIR 中找不到 golang Makefile (已检查 golang/Makefile 与 Makefile)"
-        ls -l "$GOLANG_FEED_DIR" 2>/dev/null
-        exit 1
-    fi
-
-    GO_MAJOR_MINOR=$(sed -n 's/^[[:space:]]*GO_VERSION_MAJOR_MINOR[[:space:]]*:=[[:space:]]*\([0-9]\+\.[0-9]\+\).*/\1/p' "$GOLANG_MAKEFILE" | head -n 1)
-    GO_PATCH=$(sed -n 's/^[[:space:]]*GO_VERSION_PATCH[[:space:]]*:=[[:space:]]*\([0-9]\+\).*/\1/p' "$GOLANG_MAKEFILE" | head -n 1)
-
-    if [[ -z "$GO_MAJOR_MINOR" ]]; then
-        echo "错误: 无法从 $GOLANG_MAKEFILE 提取 GO_VERSION_MAJOR_MINOR"
-        exit 1
-    fi
-    GO_MAJOR=${GO_MAJOR_MINOR%.*}
-    GO_MINOR=${GO_MAJOR_MINOR#*.}
-    GO_PATCH=${GO_PATCH:-0}
-
-    if (( GO_MAJOR > MIN_GO_MAJOR )) || (( GO_MAJOR == MIN_GO_MAJOR && GO_MINOR >= MIN_GO_MINOR )); then
-        echo "golang feed 版本校验通过: ${GO_MAJOR}.${GO_MINOR}.${GO_PATCH} (>= ${MIN_GO_MAJOR}.${MIN_GO_MINOR}) [Makefile: $GOLANG_MAKEFILE]"
-    else
-        echo "错误: golang feed 版本 ${GO_MAJOR}.${GO_MINOR}.${GO_PATCH} 低于要求 ${MIN_GO_MAJOR}.${MIN_GO_MINOR} (xray-core 需要 go >= 1.27)"
-        exit 1
-    fi
+    install_sbwml_golang_27_feed || exit 1
 
     wget https://raw.githubusercontent.com/m0eak/openwrt_patch/refs/heads/main/gl-axt1800/9999-gl-axt1800-dts-change-cooling-level.patch && echo "下载成功" || echo "下载失败"
     mv 9999-gl-axt1800-dts-change-cooling-level.patch ./target/linux/qualcommax/patches-6.12/9999-gl-axt1800-dts-change-cooling-level.patch && echo "移动成功" || echo "移动失败"
@@ -177,6 +337,8 @@ elif [[ "$WORKFLOW_NAME" == "GL-MT3600BE" ]]; then
     echo ">>> 检测到设备: $WORKFLOW_NAME。开始执行 MT3600BE 的特定修改"
 
     set_default_ip "192.168.9.1" "mt3600be"
+    patch_mt3600be_fan_cooling_levels || exit 1
+    ensure_mt3600be_golang_127 || exit 1
 
 # --- 逻辑块 5: 处理 GL-MT5000 ---
 elif [[ "$WORKFLOW_NAME" == "GL-MT5000" ]]; then
