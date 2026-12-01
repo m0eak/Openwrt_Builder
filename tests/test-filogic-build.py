@@ -1,8 +1,13 @@
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -71,6 +76,134 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("inputs.filogic_profile == ''", steps["Cache toolchain"]["if"])
         self.assertIn("build-tools", steps["Build and archive MT7987 host tools and toolchain"]["run"])
         self.assertIn("stage-images", steps["Verify MT7987 toolchain reuse and firmware"]["run"])
+        contract_run = steps["Check MT7987 source and toolchain configuration"]["run"]
+        self.assertIn("check-dts", contract_run)
+        self.assertIn("--require-cooling-levels", contract_run)
+
+
+def fdt_u32(*values):
+    return struct.pack(f">{len(values)}I", *values)
+
+
+def fdt_strs(*items):
+    return b"".join(item.encode("utf-8") + b"\x00" for item in items)
+
+
+def build_fdt(root):
+    strings = bytearray()
+    string_offsets = {}
+    struct_buf = bytearray()
+
+    def add_string(name):
+        if name not in string_offsets:
+            string_offsets[name] = len(strings)
+            strings.extend(name.encode("utf-8") + b"\x00")
+        return string_offsets[name]
+
+    def pad4(buf):
+        rem = len(buf) % 4
+        if rem:
+            buf.extend(b"\x00" * (4 - rem))
+
+    def emit_node(node):
+        struct_buf.extend(struct.pack(">I", 1))
+        struct_buf.extend(node["name"].encode("utf-8") + b"\x00")
+        pad4(struct_buf)
+        for key, value in node.get("props", {}).items():
+            struct_buf.extend(struct.pack(">3I", 3, len(value), add_string(key)))
+            struct_buf.extend(value)
+            pad4(struct_buf)
+        for child in node.get("children", []):
+            emit_node(child)
+        struct_buf.extend(struct.pack(">I", 2))
+
+    emit_node(root)
+    struct_buf.extend(struct.pack(">I", 9))
+    off_struct = 56
+    off_strings = off_struct + len(struct_buf)
+    totalsize = off_strings + len(strings)
+    header = struct.pack(
+        ">10I",
+        0xD00DFEED, totalsize, off_struct, off_strings, 40,
+        17, 16, 0, len(strings), len(struct_buf),
+    )
+    return header + (b"\x00" * 16) + bytes(struct_buf) + bytes(strings)
+
+
+def make_mt3600be_dtb(helper, *, levels=None, fan_status="okay",
+                      compat=("glinet,gl-mt3600be", "mediatek,mt7987a"),
+                      partitions=None, ubi_compat="linux,ubi"):
+    levels = helper.MT3600BE_COOLING_LEVELS if levels is None else levels
+    partitions = helper.MT3600BE_PARTITIONS if partitions is None else partitions
+    part_children = []
+    for label, (offset, size) in partitions.items():
+        props = {"label": fdt_strs(label), "reg": fdt_u32(offset, size)}
+        if label == "ubi" and ubi_compat:
+            props["compatible"] = fdt_strs(ubi_compat)
+        part_children.append({"name": f"partition@{offset:x}", "props": props, "children": []})
+    root = {
+        "name": "",
+        "props": {"compatible": fdt_strs(*compat)},
+        "children": [
+            {
+                "name": "pwm-fan",
+                "props": {
+                    "compatible": fdt_strs("pwm-fan"),
+                    "status": fdt_strs(fan_status),
+                    "cooling-levels": fdt_u32(*levels),
+                },
+                "children": [],
+            },
+            {
+                "name": "spi@11009000",
+                "props": {},
+                "children": [
+                    {
+                        "name": "flash@0",
+                        "props": {"compatible": fdt_strs("spi-nand")},
+                        "children": [
+                            {
+                                "name": "partitions",
+                                "props": {"compatible": fdt_strs("fixed-partitions")},
+                                "children": part_children,
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    return build_fdt(root)
+
+
+def make_fit_image(dtb_blob, *, compression="none", include_fdt=True):
+    images = [
+        {"name": "kernel-1", "props": {"type": fdt_strs("kernel"), "data": b"kernel"}, "children": []},
+    ]
+    if include_fdt:
+        images.append({
+            "name": "fdt-1",
+            "props": {
+                "type": fdt_strs("flat_dt"),
+                "compression": fdt_strs(compression),
+                "data": dtb_blob,
+            },
+            "children": [],
+        })
+    return build_fdt({
+        "name": "",
+        "props": {"description": fdt_strs("test FIT")},
+        "children": [{"name": "images", "props": {}, "children": images}],
+    })
+
+
+def make_sysupgrade_tar(kernel_blob, profile=PROFILE):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as archive:
+        info = tarfile.TarInfo(f"sysupgrade-{profile}/kernel")
+        info.size = len(kernel_blob)
+        archive.addfile(info, io.BytesIO(kernel_blob))
+    return buf.getvalue()
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -175,13 +308,16 @@ class ImageTests(unittest.TestCase):
               b"luci-app-ttyd - 1\nttyd - 1\nluci-app-wifischedule - 1\nwifischedule - 1\n"
               b"easytier - 1\nfancontrol - 1\nluci-app-easytier - 1\n"
               b"luci-app-fancontrol - 1\nluci-app-passwall2 - 1\n")
+        helper = load_helper()
+        fit_blob = make_fit_image(make_mt3600be_dtb(helper))
+        sysupgrade_blob = make_sysupgrade_tar(fit_blob)
         images = []
-        for suffix, kind, filesystem in (
-            ("initramfs-kernel.bin", "kernel", "initramfs"),
-            ("squashfs-sysupgrade.bin", "sysupgrade", "squashfs"),
+        for suffix, kind, filesystem, content in (
+            ("initramfs-kernel.bin", "kernel", "initramfs", fit_blob),
+            ("squashfs-sysupgrade.bin", "sysupgrade", "squashfs", sysupgrade_blob),
         ):
             name = f"{prefix}-{suffix}"
-            write(name, suffix.encode())
+            write(name, content)
             images.append({"name": name, "sha256": records[name], "type": kind,
                            "filesystem": filesystem})
         profiles = {"target": "mediatek/filogic", "arch_packages": "aarch64_cortex-a53",
@@ -282,6 +418,229 @@ class ImageTests(unittest.TestCase):
             image.unlink()
             with self.assertRaisesRegex(ValueError, "missing"):
                 helper.verify_images(directory, PROFILE)
+
+
+class DeviceTreeContractTests(unittest.TestCase):
+    def make_dts_source(self, root, *, dts_dir="../dts", cooling_levels=None,
+                        ubi_offset=0x800000, ubi_size=0x1D800000, extra_patch=None):
+        mediatek = root / "target/linux/mediatek"
+        (mediatek / "image").mkdir(parents=True, exist_ok=True)
+        (mediatek / "dts").mkdir(parents=True, exist_ok=True)
+        (mediatek / "patches-6.12").mkdir(parents=True, exist_ok=True)
+        (mediatek / "image/filogic.mk").write_text(
+            "define Device/glinet_gl-mt3600be\n"
+            "  DEVICE_DTS := mt7987a-glinet-gl-mt3600be\n"
+            f"  DEVICE_DTS_DIR := {dts_dir}\n"
+            "endef\n"
+        )
+        cooling_line = f"\tcooling-levels = <{cooling_levels}>;\n" if cooling_levels is not None else ""
+        (mediatek / "dts/mt7987a-glinet-gl-mt3600be.dts").write_text(
+            '/dts-v1/;\n/ {\n'
+            '\tmodel = "GL.iNet GL-MT3600BE";\n'
+            '\tcompatible = "glinet,gl-mt3600be", "mediatek,mt7987a", "mediatek,mt7987";\n'
+            '};\n\n'
+            '&fan {\n'
+            '\tfan-supply = <&fan_3p3v>;\n'
+            '\tpwms = <&pwm 1 50000 0>;\n'
+            '\tstatus = "okay";\n'
+            f'{cooling_line}'
+            '};\n\n'
+            '&spi2 {\n'
+            '\tflash@0 {\n'
+            '\t\tcompatible = "spi-nand";\n'
+            '\t\tpartitions {\n'
+            '\t\t\tcompatible = "fixed-partitions";\n'
+            '\t\t\tpartition@0 { label = "BL2"; reg = <0x0 0x100000>; };\n'
+            '\t\t\tpartition@100000 { label = "u-boot-env"; reg = <0x100000 0x80000>; };\n'
+            '\t\t\tpartition@180000 { label = "Factory"; reg = <0x180000 0x400000>; };\n'
+            '\t\t\tpartition@580000 { label = "FIP"; reg = <0x580000 0x200000>; };\n'
+            '\t\t\tpartition@780000 { label = "log"; reg = <0x780000 0x40000>; };\n'
+            '\t\t\tpartition@7c0000 { label = "CFG"; reg = <0x7c0000 0x40000>; };\n'
+            f'\t\t\tpartition@800000 {{ label = "ubi"; reg = <0x{ubi_offset:x} 0x{ubi_size:x}>; compatible = "linux,ubi"; }};\n'
+            '\t\t};\n'
+            '\t};\n'
+            '};\n'
+        )
+        if extra_patch is not None:
+            (mediatek / "patches-6.12/999-mt7987-test.patch").write_text(extra_patch)
+
+    def test_dts_contract_accepts_valid_upstream_and_patched_trees_and_rejects_drift(self):
+        helper = load_helper()
+        patched_levels = " ".join(map(str, helper.MT3600BE_COOLING_LEVELS))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_dts_source(root)
+            helper.check_dts(root, PROFILE, require_cooling_levels=False)
+            with self.assertRaisesRegex(ValueError, "256-level cooling-levels"):
+                helper.check_dts(root, PROFILE, require_cooling_levels=True)
+
+            self.make_dts_source(root, cooling_levels=patched_levels)
+            helper.check_dts(root, PROFILE, require_cooling_levels=True)
+
+            # Removed cooling-device line in a patch must not false-positive.
+            self.make_dts_source(
+                root,
+                cooling_levels=patched_levels,
+                extra_patch="-cooling-device = <&fan 0 1>;\n+cooling-device = <&cpu0 0 1>;\n",
+            )
+            helper.check_dts(root, PROFILE, require_cooling_levels=True)
+
+            for label, kwargs, pattern in (
+                ("dts_dir", {"dts_dir": "dts"}, "DEVICE_DTS_DIR drifted"),
+                ("ubi_offset", {"ubi_offset": 0x900000}, "partitions drifted"),
+                ("ubi_size", {"ubi_size": 0x10000000}, "partitions drifted"),
+                ("old_levels", {"cooling_levels": "0 128 255", "require": True}, "256-level cooling-levels"),
+                ("fan_thermal", {"extra_patch": "+cooling-device = <&fan 1 1>;\n"}, "conflicting &fan"),
+            ):
+                with self.subTest(case=label):
+                    sub = root / label
+                    clean_kwargs = {k: v for k, v in kwargs.items() if k != "require"}
+                    self.make_dts_source(sub, **clean_kwargs)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        helper.check_dts(sub, PROFILE, require_cooling_levels=kwargs.get("require", False))
+
+        real_source = Path("/home/m0eak/lobehub-work-dir/be12pro-mt798x-rebase")
+        if (real_source / "target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts").is_file():
+            helper.check_dts(real_source, PROFILE, require_cooling_levels=False)
+
+    def test_fit_and_dtb_readback_validates_firmware_and_rejects_bad_blobs(self):
+        helper = load_helper()
+        good_dtb = make_mt3600be_dtb(helper)
+        helper.verify_mt3600be_dtb(helper.extract_fit_dtb(make_fit_image(good_dtb)), label="inline")
+
+        # External FIT variants: data-position and data-offset.
+        for prop_name in ("data-position", "data-offset"):
+            with self.subTest(fit_layout=prop_name):
+                base_fit = build_fdt({
+                    "name": "",
+                    "props": {},
+                    "children": [{
+                        "name": "images",
+                        "props": {},
+                        "children": [{
+                            "name": "fdt-1",
+                            "props": {
+                                "type": fdt_strs("flat_dt"),
+                                prop_name: fdt_u32(0),
+                                "data-size": fdt_u32(len(good_dtb)),
+                            },
+                            "children": [],
+                        }],
+                    }],
+                })
+                padded = base_fit + (b"\x00" * ((4 - len(base_fit) % 4) % 4))
+                payload_pos = len(padded)
+                payload_val = payload_pos if prop_name == "data-position" else 0
+                header_fit = build_fdt({
+                    "name": "",
+                    "props": {},
+                    "children": [{
+                        "name": "images",
+                        "props": {},
+                        "children": [{
+                            "name": "fdt-1",
+                            "props": {
+                                "type": fdt_strs("flat_dt"),
+                                prop_name: fdt_u32(payload_val),
+                                "data-size": fdt_u32(len(good_dtb)),
+                            },
+                            "children": [],
+                        }],
+                    }],
+                })
+                assert len(header_fit) == len(base_fit)
+                ext_fit = header_fit + (b"\x00" * ((4 - len(header_fit) % 4) % 4)) + good_dtb
+                self.assertEqual(helper.extract_fit_dtb(ext_fit), good_dtb)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            prefix = f"openwrt-mediatek-filogic-{PROFILE}"
+            manifest = tmp_dir / f"{prefix}.manifest"
+            manifest.write_text("dummy")
+            initramfs = tmp_dir / f"{prefix}-initramfs-kernel.bin"
+            sysupgrade = tmp_dir / f"{prefix}-squashfs-sysupgrade.bin"
+            good_fit = make_fit_image(good_dtb)
+            initramfs.write_bytes(good_fit)
+            sysupgrade.write_bytes(make_sysupgrade_tar(good_fit))
+            files = {
+                f"{prefix}.manifest": manifest,
+                initramfs.name: initramfs,
+                sysupgrade.name: sysupgrade,
+            }
+            helper.verify_firmware_dtb(files, PROFILE)
+            # Non-MT3600BE profiles (e.g. tenda_be12-pro) must not be parsed as MT3600BE FIT.
+            helper.verify_firmware_dtb(files, "tenda_be12-pro")
+
+            for label, dtb_fn, pattern in (
+                ("wrong_levels", lambda: make_mt3600be_dtb(helper, levels=(0, 128, 255)), "cooling-levels mismatch"),
+                ("disabled_fan", lambda: make_mt3600be_dtb(helper, fan_status="disabled"), "status is not okay"),
+                ("wrong_compat", lambda: make_mt3600be_dtb(helper, compat=("other,board",)), "compatible missing"),
+                ("shifted_factory", lambda: make_mt3600be_dtb(
+                    helper, partitions=helper.MT3600BE_PARTITIONS | {"Factory": (0x200000, 0x400000)}
+                ), "partitions mismatch"),
+                ("shifted_ubi", lambda: make_mt3600be_dtb(
+                    helper, partitions=helper.MT3600BE_PARTITIONS | {"ubi": (0x900000, 0x1D800000)}
+                ), "partitions mismatch"),
+            ):
+                with self.subTest(bad_dtb=label):
+                    sysupgrade.write_bytes(make_sysupgrade_tar(make_fit_image(dtb_fn())))
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        helper.verify_firmware_dtb(files, PROFILE)
+
+            sysupgrade.write_bytes(make_sysupgrade_tar(make_fit_image(good_dtb, include_fdt=False)))
+            with self.assertRaisesRegex(ValueError, "flat_dt"):
+                helper.verify_firmware_dtb(files, PROFILE)
+
+    @unittest.skipIf(shutil.which("dtc") is None, "dtc not available")
+    def test_real_dtc_compiled_fit_and_dtb_pass_readback(self):
+        helper = load_helper()
+        levels = " ".join(map(str, helper.MT3600BE_COOLING_LEVELS))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dts = root / "mt3600be.dts"
+            dtb = root / "mt3600be.dtb"
+            its = root / "fit.its"
+            itb = root / "fit.itb"
+            dts.write_text(
+                '/dts-v1/;\n/ {\n'
+                '\tcompatible = "glinet,gl-mt3600be", "mediatek,mt7987a";\n'
+                '\tpwm-fan {\n'
+                '\t\tcompatible = "pwm-fan";\n'
+                '\t\tstatus = "okay";\n'
+                f'\t\tcooling-levels = <{levels}>;\n'
+                '\t};\n'
+                '\tspi@11009000 {\n'
+                '\t\tflash@0 {\n'
+                '\t\t\tcompatible = "spi-nand";\n'
+                '\t\t\tpartitions {\n'
+                '\t\t\t\tcompatible = "fixed-partitions";\n'
+                '\t\t\t\tpartition@0 { label = "BL2"; reg = <0x0 0x100000>; read-only; };\n'
+                '\t\t\t\tpartition@100000 { label = "u-boot-env"; reg = <0x100000 0x80000>; };\n'
+                '\t\t\t\tpartition@180000 { label = "Factory"; reg = <0x180000 0x400000>; read-only; };\n'
+                '\t\t\t\tpartition@580000 { label = "FIP"; reg = <0x580000 0x200000>; read-only; };\n'
+                '\t\t\t\tpartition@780000 { label = "log"; reg = <0x780000 0x40000>; read-only; };\n'
+                '\t\t\t\tpartition@7c0000 { label = "CFG"; reg = <0x7c0000 0x40000>; read-only; };\n'
+                '\t\t\t\tpartition@800000 { label = "ubi"; reg = <0x800000 0x1d800000>; compatible = "linux,ubi"; };\n'
+                '\t\t\t};\n'
+                '\t\t};\n'
+                '\t};\n'
+                '};\n'
+            )
+            subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(dtb), str(dts)], check=True)
+            its.write_text(
+                '/dts-v1/;\n/ {\n'
+                '\timages {\n'
+                '\t\tfdt-1 {\n'
+                '\t\t\tdescription = "MT3600BE DTB";\n'
+                f'\t\t\tdata = /incbin/("{dtb}");\n'
+                '\t\t\ttype = "flat_dt";\n'
+                '\t\t\tcompression = "none";\n'
+                '\t\t};\n'
+                '\t};\n'
+                '};\n'
+            )
+            subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(itb), str(its)], check=True)
+            helper.verify_mt3600be_dtb(helper.extract_fit_dtb(itb.read_bytes()), label="real-dtc")
 
 
 if __name__ == "__main__":

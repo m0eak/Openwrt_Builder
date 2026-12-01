@@ -439,6 +439,13 @@ jobs:
             echo "MT7987 source, host ABI or toolchain options differ from the producer" >&2
             exit 1
           fi
+          if [[ "$PROFILE" == "glinet_gl-mt3600be" ]]; then
+            if [[ "$PRODUCER" == true ]]; then
+              python3 sh/filogic-build.py check-dts "$OPENWRT_PATH" "$PROFILE"
+            else
+              python3 sh/filogic-build.py check-dts "$OPENWRT_PATH" "$PROFILE" --require-cooling-levels
+            fi
+          fi
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "MT7987 toolchain key $key"
 
