@@ -13,6 +13,16 @@ on:
         description: '仅验证 MT7987 共享构建与设备产物'
         type: boolean
         default: false
+      repo_url:
+        description: 'MT7987 源码仓库地址（留空默认上游）'
+        type: string
+        required: false
+        default: 'https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git'
+      repo_branch:
+        description: 'MT7987 源码分支（留空默认 25.12-dev-wifi7）'
+        type: string
+        required: false
+        default: '25.12-dev-wifi7'
 
 jobs:
   producer:
@@ -21,8 +31,8 @@ jobs:
     with:
       device: MT7987
       workflow_name: MT7987
-      repo_url: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
-      repo_branch: 25.12-dev-wifi7
+      repo_url: ${{ inputs.repo_url || 'https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git' }}
+      repo_branch: ${{ inputs.repo_branch || '25.12-dev-wifi7' }}
       source_config_file: defconfig/low-mem-512m/mt7987-mt7993-be3600.config
       config_file: ./config/mt3600be.config
       diy_p2_sh: ''
@@ -54,8 +64,8 @@ jobs:
       source_config_file: ${{ matrix.source_config_file }}
       diy_p2_sh: ${{ matrix.diy_p2_sh }}
       workflow_name: ${{ matrix.device }}
-      repo_url: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
-      repo_branch: 25.12-dev-wifi7
+      repo_url: ${{ inputs.repo_url || 'https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git' }}
+      repo_branch: ${{ inputs.repo_branch || '25.12-dev-wifi7' }}
       source_commit: ${{ needs.producer.outputs.source_commit }}
       filogic_toolchain_key: ${{ needs.producer.outputs.filogic_toolchain_key }}
       filogic_profile: ${{ matrix.profile }}
