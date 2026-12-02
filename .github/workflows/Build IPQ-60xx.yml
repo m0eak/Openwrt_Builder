@@ -2,7 +2,7 @@ name: Build IPQ-60xx
 
 on:
   schedule:
-    - cron: '0 16 */5 * *'
+    - cron: '37 20 * * 3'
   repository_dispatch:
   workflow_dispatch:
     inputs:

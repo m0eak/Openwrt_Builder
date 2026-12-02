@@ -2,7 +2,7 @@ name: Build filogic
 
 on:
   schedule:
-    - cron: '0 2 */4 * *'
+    - cron: '17 20 * * 0'
   workflow_dispatch:
     inputs:
       docker:
