@@ -306,8 +306,9 @@ class ImageTests(unittest.TestCase):
 
         write(manifest, b"kmod-mt7993 - 1\nluci - 1\nluci-app-mtwifi-cfg - 1\n"
               b"luci-app-ttyd - 1\nttyd - 1\nluci-app-wifischedule - 1\nwifischedule - 1\n"
-              b"easytier - 1\nfancontrol - 1\nluci-app-easytier - 1\n"
-              b"luci-app-fancontrol - 1\nluci-app-passwall2 - 1\n")
+              b"default-settings-m0eak - 1\neasytier - 1\nfancontrol - 1\n"
+              b"luci-app-easytier - 1\nluci-app-fancontrol - 1\nluci-app-passwall2 - 1\n"
+              b"luci-app-vantage - 1\nluci-theme-vantage - 1\n")
         helper = load_helper()
         fit_blob = make_fit_image(make_mt3600be_dtb(helper))
         sysupgrade_blob = make_sysupgrade_tar(fit_blob)
@@ -358,12 +359,16 @@ class ImageTests(unittest.TestCase):
                 helper.verify_images(firmware, PROFILE)
                 self.assertEqual((package_list / "packages.txt").read_text().splitlines(), [
                     "luci-app-easytier", "luci-app-fancontrol", "luci-app-mtwifi-cfg",
-                    "luci-app-passwall2", "luci-app-ttyd", "luci-app-wifischedule",
+                    "luci-app-passwall2", "luci-app-ttyd", "luci-app-vantage",
+                    "luci-app-wifischedule",
                 ])
                 self.assertEqual((package_list / "packages-full.txt").read_text().splitlines(),
                                  sorted(installed))
                 self.assertIn("kmod-hwmon-pwmfan - 1", (firmware / f"{prefix}.manifest").read_text())
-                for pkg in ("luci-app-passwall2", "easytier", "fancontrol"):
+                for pkg in (
+                    "default-settings-m0eak", "luci-app-passwall2", "easytier",
+                    "fancontrol", "luci-app-vantage", "luci-theme-vantage",
+                ):
                     with self.subTest(missing_custom=pkg):
                         bad_dir = Path(tmp) / f"missing-{pkg}"
                         bad_dir.mkdir()

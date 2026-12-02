@@ -17,11 +17,14 @@ import tempfile
 RADIOS = {"glinet_gl-mt3600be": ("MT7993", "BE3600"), "tenda_be12-pro": ("MT7992", "BE7200")}
 MT3600BE_PACKAGES = {"luci-app-ttyd", "ttyd", "luci-app-wifischedule", "wifischedule"}
 MT3600BE_CUSTOM_PACKAGES = {
+    "default-settings-m0eak",
     "easytier",
     "fancontrol",
     "luci-app-easytier",
     "luci-app-fancontrol",
     "luci-app-passwall2",
+    "luci-app-vantage",
+    "luci-theme-vantage",
 }
 MT3600BE_COOLING_LEVELS = tuple([0] + [36] * 36 + list(range(37, 256)))
 MT3600BE_PARTITIONS = {
