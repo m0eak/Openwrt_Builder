@@ -136,76 +136,6 @@ install_sbwml_golang_27_feed() {
     validate_golang_min_version "$golang_makefile" 1 27
 }
 
-patch_mt3600be_fan_cooling_levels() {
-    local dts="target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
-    python3 - "$dts" <<'PY'
-import os
-import re
-import stat
-import sys
-import tempfile
-from pathlib import Path
-
-path = Path(sys.argv[1])
-levels = [0] + [36] * 36 + list(range(37, 256))
-assert len(levels) == 256
-line = f"\tcooling-levels = <{' '.join(map(str, levels))}>;"
-
-try:
-    if not path.is_file():
-        raise ValueError(f"目标 DTS 文件不存在: {path}")
-    text = path.read_text()
-    if "GL-MT3600BE" not in text:
-        raise ValueError(f"目标 DTS 文件不包含 GL-MT3600BE 标识: {path}")
-
-    blocks = list(re.finditer(r"(&fan\s*\{)(.*?)(\n\};)", text, re.S))
-    if len(blocks) != 1:
-        raise ValueError(f"DTS 中 &fan 节点数量异常 ({len(blocks)}): {path}")
-
-    block = blocks[0]
-    prefix, body, suffix = block.group(1), block.group(2), block.group(3)
-    if re.search(r"^[ \t]*cooling-levels\b", body, re.M):
-        if body.count(line) == 1:
-            sys.exit(0)
-        new_body, replacements = re.subn(
-            r"^[ \t]*cooling-levels\s*=\s*<[^>]*>;",
-            line,
-            body,
-            flags=re.M,
-        )
-        if replacements != 1:
-            raise ValueError(f"&fan 节点中 cooling-levels 数量异常 ({replacements})")
-    else:
-        status_anchor = '\tstatus = "okay";'
-        if body.count(status_anchor) != 1:
-            raise ValueError('&fan 节点中 status = "okay"; 锚点缺失或重复')
-        new_body = body.replace(status_anchor, f"{status_anchor}\n{line}")
-
-    updated = text[:block.start()] + prefix + new_body + suffix + text[block.end():]
-    if updated.count(line) != 1:
-        raise ValueError("更新后 DTS cooling-levels 校验失败")
-
-    fd, temporary = tempfile.mkstemp(prefix=".mt3600be_dts.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as output:
-            os.fchmod(output.fileno(), stat.S_IMODE(path.stat().st_mode))
-            output.write(updated)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-    verify_text = path.read_text()
-    if verify_text.count(line) != 1:
-        raise ValueError("落盘后 DTS cooling-levels 校验失败")
-except (OSError, ValueError) as exc:
-    print(f"错误: MT3600BE DTS cooling-levels 修改失败: {exc}", file=sys.stderr)
-    sys.exit(1)
-PY
-    [ "$?" -eq 0 ] || return 1
-    echo "已为 MT3600BE DTS (&fan) 配置 256 级 cooling-levels"
-}
-
 ensure_mt3600be_golang_127() {
     local golang_dir="feeds/packages/lang/golang"
     local values_mk="$golang_dir/golang-values.mk"
@@ -298,8 +228,6 @@ if [[ "$WORKFLOW_NAME" == "AXT-1800" || "$WORKFLOW_NAME" == "JDC-AX6600" || "$WO
     # feed 替换，27.x 分支 = Go 1.27.1（openwrt master 同代版本）
     install_sbwml_golang_27_feed || exit 1
 
-    wget https://raw.githubusercontent.com/m0eak/openwrt_patch/refs/heads/main/gl-axt1800/9999-gl-axt1800-dts-change-cooling-level.patch && echo "下载成功" || echo "下载失败"
-    mv 9999-gl-axt1800-dts-change-cooling-level.patch ./target/linux/qualcommax/patches-6.12/9999-gl-axt1800-dts-change-cooling-level.patch && echo "移动成功" || echo "移动失败"
     rm -f package/kernel/mac80211/patches/nss/ath11k/999-902-ath11k-fix-WDS-by-disabling-nwds.patch && echo "删除patch1成功"
     rm -f package/kernel/mac80211/patches/nss/subsys/999-775-wifi-mac80211-Changes-for-WDS-MLD.patch && echo "删除patch2成功"
 
@@ -337,7 +265,6 @@ elif [[ "$WORKFLOW_NAME" == "GL-MT3600BE" ]]; then
     echo ">>> 检测到设备: $WORKFLOW_NAME。开始执行 MT3600BE 的特定修改"
 
     set_default_ip "192.168.9.1" "mt3600be"
-    patch_mt3600be_fan_cooling_levels || exit 1
     ensure_mt3600be_golang_127 || exit 1
 
 # --- 逻辑块 5: 处理 GL-MT5000 ---

@@ -50,21 +50,32 @@ sed -i "s/option holdoff '4'/option holdoff '2'/" /etc/config/luci
 sed -i "s/option timeout '5'/option timeout '3'/" /etc/config/luci
 sed -i "s/option display '1.5'/option display '1'/" /etc/config/luci
 
+migrate_legacy_fancontrol_file() {
+  case "$(uci -q get fancontrol.settings.fan_file)" in
+    */cooling_device*/cur_state)
+      uci set fancontrol.settings.fan_file='auto'
+      ;;
+  esac
+}
+
 if [ "$( $PACKAGE_MANAGER 2>/dev/null| grep -c "^luci-app-fancontrol")" -ne '0' ] && [ "$(grep -c "AXT1800" /etc/board.json)" -ne '0' ];then
+  migrate_legacy_fancontrol_file
   uci set fancontrol.settings.enabled='1'
-  uci set fancontrol.settings.fan_file='/sys/devices/virtual/thermal/cooling_device1/cur_state'
   uci set fancontrol.settings.start_speed='65'
   uci set fancontrol.settings.start_temp='70'
+  uci set fancontrol.settings.full_speed_temp='82'
+  uci set fancontrol.settings.hysteresis='8'
   uci commit fancontrol
   /etc/init.d/fancontrol restart
 fi
 
 if [ "$( $PACKAGE_MANAGER 2>/dev/null| grep -c "^luci-app-fancontrol")" -ne '0' ] && [ "$(grep -c "MT3600BE" /etc/board.json)" -ne '0' ];then
+  migrate_legacy_fancontrol_file
   uci set fancontrol.settings.enabled='1'
   uci set fancontrol.settings.start_speed='96'
   uci set fancontrol.settings.start_temp='65'
-  uci set fancontrol.settings.hysteresis_temp='8'
-  uci set fancontrol.settings.max_temp='82'
+  uci set fancontrol.settings.hysteresis='8'
+  uci set fancontrol.settings.full_speed_temp='82'
   uci commit fancontrol
   /etc/init.d/fancontrol restart
 fi

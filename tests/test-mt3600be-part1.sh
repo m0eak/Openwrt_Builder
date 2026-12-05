@@ -6,9 +6,6 @@ PART1="$PROJECT/sh/scripts-part1.sh"
 fixture="$(mktemp -d -t mt3600be-part1.XXXXXX)"
 trap 'rm -rf "$fixture"' EXIT
 
-EXPECTED_LEVELS="$(python3 -c 'print(" ".join(map(str, [0] + [36] * 36 + list(range(37, 256)))))')"
-EXPECTED_LINE=$'\tcooling-levels = <'"$EXPECTED_LEVELS"$'>;'
-
 setup_fixture() {
     local root="$1"
     rm -rf "$root"
@@ -59,60 +56,32 @@ run_part1() {
     )
 }
 
-# 1) Happy path: default IP, 256-level cooling-levels, and Go 1.27 default switch.
+# 1) Happy path: default IP and Go 1.27 switch, leaving upstream DTS untouched.
 case1="$fixture/case1"
 setup_fixture "$case1"
+dts="$case1/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
+orig_dts_sha="$(sha256sum "$dts")"
 run_part1 "$case1"
 
 grep -Fq '192.168.9.1' "$case1/package/base-files/files/bin/config_generate"
 ! grep -Fq '192.168.1.1' "$case1/package/base-files/files/bin/config_generate"
-
-dts="$case1/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
-test "$(stat -c %a "$dts")" = 644
-grep -Fqx "$EXPECTED_LINE" "$dts"
-test "$(grep -Fc 'cooling-levels =' "$dts")" = 1
+test "$orig_dts_sha" = "$(sha256sum "$dts")"
 
 values_mk="$case1/feeds/packages/lang/golang/golang-values.mk"
 grep -Fxq 'GO_DEFAULT_VERSION:=1.27' "$values_mk"
 
-# 2) Idempotency: second run leaves DTS and golang-values.mk byte-identical.
-dts_sha="$(sha256sum "$dts")"
+# 2) Idempotency: second run leaves golang-values.mk and DTS byte-identical.
 values_sha="$(sha256sum "$values_mk")"
 run_part1 "$case1"
-test "$dts_sha" = "$(sha256sum "$dts")"
+test "$orig_dts_sha" = "$(sha256sum "$dts")"
 test "$values_sha" = "$(sha256sum "$values_mk")"
 
-# 3) Existing cooling-levels with a different value is replaced in-place.
-case2="$fixture/case2"
-setup_fixture "$case2"
-sed -i 's/\tstatus = "okay";/\tstatus = "okay";\n\tcooling-levels = <0 128 255>;/' \
-    "$case2/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
-run_part1 "$case2"
-grep -Fqx "$EXPECTED_LINE" "$case2/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
-test "$(grep -Fc 'cooling-levels =' "$case2/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts")" = 1
-
-# 4) Failure cases: missing DTS or missing &fan node must fail non-zero.
-case_missing="$fixture/case_missing"
-setup_fixture "$case_missing"
-rm -f "$case_missing/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts"
-if run_part1 "$case_missing" >/dev/null 2>&1; then
-    echo "Expected failure when DTS is missing" >&2
-    exit 1
-fi
-
-case_nofan="$fixture/case_nofan"
-setup_fixture "$case_nofan"
-cat > "$case_nofan/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts" <<'EOF'
-/dts-v1/;
-/ {
-	model = "GL.iNet GL-MT3600BE";
-};
-EOF
-nofan_sha="$(sha256sum "$case_nofan/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts")"
-if run_part1 "$case_nofan" >/dev/null 2>&1; then
-    echo "Expected failure when &fan node is missing" >&2
-    exit 1
-fi
-test "$nofan_sha" = "$(sha256sum "$case_nofan/target/linux/mediatek/dts/mt7987a-glinet-gl-mt3600be.dts")"
+# 3) No DTS file dependency: succeeds even when DTS directory is absent.
+case_nodts="$fixture/case_nodts"
+setup_fixture "$case_nodts"
+rm -rf "$case_nodts/target"
+run_part1 "$case_nodts"
+grep -Fq '192.168.9.1' "$case_nodts/package/base-files/files/bin/config_generate"
+grep -Fxq 'GO_DEFAULT_VERSION:=1.27' "$case_nodts/feeds/packages/lang/golang/golang-values.mk"
 
 echo "test-mt3600be-part1: OK"
