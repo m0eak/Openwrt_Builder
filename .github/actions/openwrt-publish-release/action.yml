@@ -16,7 +16,7 @@ inputs:
     required: true
   artifact-pattern:
     description: Optional artifact name pattern for the release download.
-    default: ""
+    default: "firmware-*"
   keep-latest:
     description: Number of releases to keep.
     default: "10"
@@ -100,6 +100,9 @@ runs:
           echo "- **$DEVICE_NAME**" >> release-body.md
         done
 
+        echo "" >> release-body.md
+        echo "Package lists are available in the corresponding GitHub Actions workflow artifacts." >> release-body.md
+
         if [ -n "${{ inputs.source-url }}" ]; then
           echo "" >> release-body.md
           echo "**Source repository:** \`${{ inputs.source-url }}\`" >> release-body.md
@@ -107,30 +110,6 @@ runs:
         if [ -n "${{ inputs.source-branch }}" ]; then
           echo "**Source branch/tag:** \`${{ inputs.source-branch }}\`" >> release-body.md
         fi
-
-        echo "" >> release-body.md
-        echo "---" >> release-body.md
-        echo "### LuCI package list" >> release-body.md
-        for dir in all-artifacts/package-list-*; do
-          DEVICE_NAME=$(basename "$dir" | sed 's/package-list-//')
-          echo "" >> release-body.md
-          echo "#### $DEVICE_NAME" >> release-body.md
-          sed 's/^/- /' "$dir/packages.txt" >> release-body.md
-        done
-
-        full_package_heading_written=false
-        for dir in all-artifacts/package-list-*; do
-          [ -f "$dir/packages-full.txt" ] || continue
-          if [ "$full_package_heading_written" = false ]; then
-            echo "" >> release-body.md
-            echo "### Full package list (from the firmware)" >> release-body.md
-            full_package_heading_written=true
-          fi
-          DEVICE_NAME=$(basename "$dir" | sed 's/package-list-//')
-          echo "" >> release-body.md
-          echo "#### $DEVICE_NAME" >> release-body.md
-          sed 's/^/- /' "$dir/packages-full.txt" >> release-body.md
-        done
 
         echo "::group::Release metadata"
         echo "release-tag=$RELEASE_TAG"

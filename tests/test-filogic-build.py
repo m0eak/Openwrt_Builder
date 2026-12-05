@@ -65,7 +65,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(mt5000["if"], "${{ !inputs.validation_only }}")
         self.assertEqual(jobs["publish_release"]["if"], "${{ success() && !inputs.validation_only }}")
         self.assertEqual(set(jobs["publish_release"]["needs"]), {"image", "mt5000"})
+        publish_step = jobs["publish_release"]["steps"][-1]
+        self.assertEqual(publish_step["uses"], "./.github/actions/openwrt-publish-release")
+        self.assertEqual(publish_step["with"]["artifact-pattern"], "firmware-*")
         steps = {step["name"]: step for step in reusable["jobs"]["build"]["steps"]}
+        package_upload = steps["Upload package list artifact"]["with"]
+        self.assertEqual(package_upload["name"], "package-list-${{ inputs.device }}")
+        self.assertIn("filogic-package-list", package_upload["path"])
         upload = steps["Upload MT7987 toolchain artifact"]["with"]
         download = steps["Download MT7987 toolchain artifact"]["with"]
         self.assertEqual(upload["path"].rstrip("/"), download["path"])

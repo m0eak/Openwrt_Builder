@@ -94,7 +94,7 @@ runs:
 
     - name: Delete workflow runs
       uses: GitRML/delete-workflow-runs@main
-      if: !cancelled()
+      if: ${{ !cancelled() }}
       with:
         retain_days: 5
         keep_minimum_runs: 5

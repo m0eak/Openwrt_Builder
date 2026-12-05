@@ -99,7 +99,7 @@ jobs:
         uses: ./.github/actions/openwrt-publish-release
         with:
           release-tag-prefix: filogic
-          artifact-pattern: '{firmware,package-list}-*'
+          artifact-pattern: 'firmware-*'
           release-files: |
             all-artifacts/firmware-GL-MT3600BE/*
             all-artifacts/firmware-Tenda-BE12PRO/*

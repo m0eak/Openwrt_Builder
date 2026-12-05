@@ -651,18 +651,55 @@ class WorkflowStructureTests(unittest.TestCase):
             step["run"] for step in publish_action["runs"]["steps"]
             if step.get("name") == "Generate release tag and body"
         )
-        self.assertIn("### LuCI package list", release_body_script)
-        self.assertIn('"$dir/packages.txt"', release_body_script)
-        self.assertIn('"$dir/packages-full.txt"', release_body_script)
-        self.assertRegex(
-            release_body_script,
-            r'(?s)full_package_heading_written=false.*?'
-            r'\[ -f "\$dir/packages-full\.txt" \] \|\| continue.*?'
-            r'if \[ "\$full_package_heading_written" = false \]; then\s+'
-            r'echo "" >> release-body\.md\s+'
-            r'echo "### Full package list \(from the firmware\)" >> release-body\.md\s+'
-            r'full_package_heading_written=true\s+fi',
+        self.assertEqual(
+            publish_action["inputs"]["artifact-pattern"]["default"], "firmware-*"
         )
+        for forbidden in (
+            "### LuCI package list",
+            "### Full package list",
+            "package-list-",
+            "packages.txt",
+            "packages-full.txt",
+        ):
+            self.assertNotIn(forbidden, release_body_script)
+        self.assertIn("### Firmware download", release_body_script)
+        self.assertIn("GitHub Actions workflow artifacts", release_body_script)
+
+        sandbox_script = release_body_script
+        for expression, value in (
+            ("${{ inputs.release-tag-prefix }}", "ipq-test"),
+            ("${{ inputs.source-url }}", "https://example.invalid/openwrt"),
+            ("${{ inputs.source-branch }}", "test-branch"),
+        ):
+            sandbox_script = sandbox_script.replace(expression, value)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "all-artifacts" / "firmware-AXT-1800").mkdir(parents=True)
+            env = os.environ.copy()
+            env["GITHUB_ENV"] = str(root / "github-env")
+            env["GITHUB_OUTPUT"] = str(root / "github-output")
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", sandbox_script],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+            release_body = (root / "release-body.md").read_text()
+            self.assertIn("### Firmware download", release_body)
+            self.assertIn("- **AXT-1800**", release_body)
+            self.assertIn("https://example.invalid/openwrt", release_body)
+            self.assertIn("test-branch", release_body)
+            for forbidden in (
+                "### LuCI package list",
+                "### Full package list",
+                "package-list-",
+                "packages.txt",
+                "packages-full.txt",
+            ):
+                self.assertNotIn(forbidden, release_body)
 
         r = yaml.safe_load(reusable.read_text())
         steps = r["jobs"]["build"]["steps"]
