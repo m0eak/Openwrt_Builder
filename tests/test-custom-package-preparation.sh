@@ -113,6 +113,15 @@ sha256_file() {
 # created. All later fixtures change TARGET_DIR with the function below.
 fixture_buildroot
 source "$PART2"
+
+# Honk replaces the archived daed integration and is sourced from the
+# daeuniverse OpenWrt package repository.
+[[ -n "${REPOS["https://github.com/daeuniverse/openwrt-packages"]+present}" ]] || fail "Honk OpenWrt package repository must be cloned"
+[[ -z "${REPOS["https://github.com/QiuSimons/luci-app-daed"]+present}" ]] || fail "archived luci-app-daed repository must be removed"
+if [[ " ${CONFLICTING_MAKEFILE_KEYWORDS[*]} " == *" daed "* ]]; then
+    fail "daed must be removed from conflicting Makefile keywords"
+fi
+
 fixture() {
     local next
     next="$(mktemp -d -t custom-pkg-custom.XXXXXX)"
@@ -121,6 +130,51 @@ fixture() {
     mkdir -p "$TARGET_DIR" "$next/feeds/packages/lang/rust"
     : > "$next/feeds/packages/lang/rust/Makefile"
 }
+
+# 0a) Honk repository is optional in fixtures that do not clone it.
+fixture
+if ! prepare_honk_packages; then
+    fail "missing Honk source repository should be a no-op"
+fi
+
+# 0b) A valid upstream checkout is flattened to the four supported packages.
+fixture
+honk_src="$TARGET_DIR/openwrt-packages"
+mkdir -p "$honk_src/honk/files" "$honk_src/luci-app-honk" \
+    "$honk_src/luci-lib-daeuniverse" "$honk_src/vmlinux-btf-builtin" \
+    "$honk_src/dae" "$honk_src/luci-app-dae" "$honk_src/vmlinux-btf" \
+    "$TARGET_DIR/honk"
+for f in honk/files/honk.init honk/files/honk.config \
+    honk/files/honk.uci-defaults honk/files/config.dae \
+    luci-app-honk/Makefile luci-lib-daeuniverse/Makefile \
+    vmlinux-btf-builtin/Makefile; do
+    : > "$honk_src/$f"
+done
+: > "$honk_src/honk/Makefile"
+: > "$honk_src/honk/build.sh"
+: > "$TARGET_DIR/honk/stale"
+if ! prepare_honk_packages; then
+    fail "valid Honk source repository should be prepared"
+fi
+for package in honk luci-app-honk luci-lib-daeuniverse vmlinux-btf-builtin; do
+    [ -d "$TARGET_DIR/$package" ] || fail "Honk package should be flattened: $package"
+done
+cmp -s "$SCRIPT_DIR/../sh/honk-prebuilt.Makefile" "$TARGET_DIR/honk/Makefile" || fail "prebuilt Honk Makefile should replace upstream Makefile"
+[ ! -e "$TARGET_DIR/honk/build.sh" ] || fail "upstream Honk build.sh should be removed"
+[ ! -e "$TARGET_DIR/honk/stale" ] || fail "stale Honk destination should be replaced"
+for dropped in dae luci-app-dae vmlinux-btf openwrt-packages; do
+    [ ! -e "$TARGET_DIR/$dropped" ] || fail "unsupported Honk source should be dropped: $dropped"
+done
+
+# 0c) An incomplete upstream checkout fails before moving any package.
+fixture
+honk_src="$TARGET_DIR/openwrt-packages"
+mkdir -p "$honk_src/honk/files"
+if prepare_honk_packages; then
+    fail "incomplete Honk source repository should fail"
+fi
+[ -d "$honk_src" ] || fail "invalid Honk source should remain available for diagnosis"
+[ ! -e "$TARGET_DIR/luci-app-honk" ] || fail "invalid Honk source must not partially move packages"
 
 # 1) SmartDNS happy path (normal, then repeated/idempotent).
 fixture

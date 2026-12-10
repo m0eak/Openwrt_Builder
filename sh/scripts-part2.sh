@@ -10,6 +10,7 @@
 # Description: OpenWrt DIY script part 2 (After Update feeds)
 #
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${PWD}/package/custom"
 
 declare -A REPOS=(
@@ -41,7 +42,7 @@ declare -A REPOS=(
     # ["https://github.com/immortalwrt/homeproxy"]=""
     ["https://github.com/10000ge10000/luci-app-openclaw"]=""
     ["https://github.com/Slava-Shchipunov/awg-openwrt"]=""
-    ["https://github.com/QiuSimons/luci-app-daed"]=""
+    ["https://github.com/daeuniverse/openwrt-packages"]=""
     ["https://github.com/sirpdboy/luci-app-ddns-go.git"]=""
     ["https://github.com/tty228/luci-app-wechatpush.git"]=""
     ["https://github.com/gaoderby/luci-app-kms.git"]=""
@@ -56,7 +57,6 @@ CONFLICTING_MAKEFILE_KEYWORDS=(
     "smartdns"
     "v2ray-geodata"
     "xray-core"
-    "daed"
     "ddns-go"
 )
 
@@ -203,6 +203,45 @@ flatten_vantage_repo() {
     echo "已展开: package/custom/luci-theme-vantage + package/custom/luci-app-vantage"
 }
 
+prepare_honk_packages() {
+    local src="$TARGET_DIR/openwrt-packages"
+    local required
+    local package
+
+    if [ ! -d "$src" ]; then
+        return 0
+    fi
+
+    for required in \
+        honk/files/honk.init \
+        honk/files/honk.config \
+        honk/files/honk.uci-defaults \
+        honk/files/config.dae \
+        luci-app-honk/Makefile \
+        luci-lib-daeuniverse/Makefile \
+        vmlinux-btf-builtin/Makefile; do
+        if [ ! -f "$src/$required" ]; then
+            echo "错误: Honk 仓库缺少必需文件: $src/$required" >&2
+            return 1
+        fi
+    done
+    if [ ! -f "$SCRIPT_DIR/honk-prebuilt.Makefile" ]; then
+        echo "错误: 缺少 Honk 预编译包 Makefile: $SCRIPT_DIR/honk-prebuilt.Makefile" >&2
+        return 1
+    fi
+
+    cp "$SCRIPT_DIR/honk-prebuilt.Makefile" "$src/honk/Makefile" || return 1
+    rm -f "$src/honk/build.sh" || return 1
+
+    for package in honk luci-app-honk luci-lib-daeuniverse vmlinux-btf-builtin; do
+        rm -rf "$TARGET_DIR/$package" || return 1
+        mv "$src/$package" "$TARGET_DIR/$package" || return 1
+    done
+
+    rm -rf "$src" || { echo "错误: 删除已展开的 openwrt-packages 目录失败" >&2; return 1; }
+    echo "已展开 Honk 包: honk + luci-app-honk + luci-lib-daeuniverse + vmlinux-btf-builtin"
+}
+
 resolve_smartdns_duplicates() {
     # 只保留 passwall-packages 的 OpenWrt 集成布局：独立 pymumu/smartdns
     # 仓库的 package/openwrt/Makefile 含相对 rust include，且会造成重复定义。
@@ -339,6 +378,7 @@ main() {
     clone_custom_repos || { echo "错误: 自定义仓库克隆失败" >&2; return 1; }
     flatten_feed_layout_repos || { echo "错误: feed 布局展开失败" >&2; return 1; }
     flatten_vantage_repo || { echo "错误: Vantage 布局展开失败" >&2; return 1; }
+    prepare_honk_packages || { echo "错误: Honk 包准备失败" >&2; return 1; }
     verify_turboacc_makefile || { echo "错误: turboacc Makefile 校验失败" >&2; return 1; }
     verify_single_source_state || { echo "错误: 单一来源状态校验失败" >&2; return 1; }
 }
