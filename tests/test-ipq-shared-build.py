@@ -582,64 +582,21 @@ class WorkflowStructureTests(unittest.TestCase):
         events = d.get("on", d.get(True, {}))
         self.assertTrue({"workflow_dispatch", "repository_dispatch", "schedule"} <= set(events))
         jobs = d.get("jobs", {})
-        self.assertEqual(set(jobs), {"producer", "image", "publish_release"})
-        self.assertNotIn("strategy", jobs["producer"])
-        self.assertEqual(jobs["producer"]["uses"], "./.github/workflows/_openwrt-build-device.yml")
-        with_inputs = jobs["producer"].get("with", {})
-        self.assertEqual(with_inputs["workflow_name"], "IPQ60xx-Shared")
-        self.assertEqual(with_inputs.get("shared_build"), True)
-        self.assertEqual(with_inputs.get("shared_docker"), "${{ github.event.inputs.docker == 'true' }}")
-        self.assertEqual(with_inputs.get("producer_validation"), True)
+        self.assertEqual(set(jobs), {"axt1800", "publish_release"})
+        self.assertNotIn("strategy", jobs["axt1800"])
+        self.assertEqual(jobs["axt1800"]["uses"], "./.github/workflows/_openwrt-build-device.yml")
+        with_inputs = jobs["axt1800"].get("with", {})
+        self.assertEqual(with_inputs["device"], "AXT-1800")
+        self.assertEqual(with_inputs["config_file"], "./config/axt1800.config")
+        self.assertEqual(
+            with_inputs.get("extra_config_file"),
+            "${{ github.event.inputs.docker == 'true' && './config/docker-ipq.config' || '' }}",
+        )
+        self.assertEqual(with_inputs["workflow_name"], "AXT-1800")
+        self.assertFalse(with_inputs.get("shared_build", False))
+        self.assertFalse(with_inputs.get("producer_validation", False))
         self.assertNotIn("${{ env.", with_inputs.get("repo_url", ""))
-        self.assertEqual(jobs["image"]["needs"], "producer")
-        self.assertEqual(
-            jobs["image"]["strategy"]["matrix"]["include"],
-            [
-                {"profile": "glinet_gl-axt1800", "device": "AXT-1800"},
-                {"profile": "jdcloud_re-cs-02", "device": "JDC-AX6600"},
-            ],
-        )
-        image_steps = jobs["image"]["steps"]
-        download = next(
-            step for step in image_steps
-            if step.get("name") == "Download producer ImageBuilder artifact"
-        )
-        self.assertEqual(
-            download["with"]["name"],
-            "ipq-imagebuilder-producer-${{ github.run_id }}",
-        )
-        build_image = next(
-            step for step in image_steps
-            if step.get("name") == "Build and verify device image"
-        )
-        self.assertIn('make manifest "PROFILE=$PROFILE" "PACKAGES=$PACKAGE_ARGS"', build_image["run"])
-        self.assertIn('make image "PROFILE=$PROFILE" "PACKAGES=$PACKAGE_ARGS"', build_image["run"])
-        self.assertIn("ipq-imagebuilder-consumer.py", build_image["run"])
-        upload_names = {
-            step["with"]["name"]
-            for step in image_steps
-            if step.get("uses") == "actions/upload-artifact@main"
-        }
-        self.assertEqual(
-            upload_names,
-            {"firmware-${{ matrix.device }}", "package-list-${{ matrix.device }}"},
-        )
-        for upload in image_steps:
-            if upload.get("uses") == "actions/upload-artifact@main":
-                self.assertTrue(upload["with"]["overwrite"])
-        package_step = next(
-            step for step in image_steps
-            if step.get("name") == "Build and verify device image"
-        )
-        self.assertIn('--out "$PACKAGE_LIST_DIR/packages.txt"', package_step["run"])
-        self.assertIn('--out "$PACKAGE_LIST_DIR/packages-full.txt"', package_step["run"])
-        self.assertIn('--flavor ""', package_step["run"])
-        package_upload = next(
-            step for step in image_steps
-            if step.get("name") == "Upload device package list artifact"
-        )
-        self.assertIn("/package-list-${{ matrix.device }}/*", package_upload["with"]["path"])
-        self.assertEqual(jobs["publish_release"]["needs"], "image")
+        self.assertEqual(jobs["publish_release"]["needs"], "axt1800")
         self.assertEqual(
             jobs["publish_release"]["steps"][-1]["uses"],
             "./.github/actions/openwrt-publish-release",
