@@ -66,6 +66,26 @@ patch_rust_makefile() {
     fi
 }
 
+patch_luci_upnp_nft_counter() {
+    # miniupnpd-nftables 2.3.11 在 upnp_prerouting 规则中新增 counter packets/bytes，
+    # 上游 openwrt/luci#9214 / #9269 尚未合并，这里按 #9269 幂等修补匹配正则。
+    local upnp_ucode="feeds/luci/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp"
+    local old_pattern='th dport ([0-9]+) dnat ip to ([0-9.]+):([0-9]+)/);'
+    local new_pattern='th dport ([0-9]+) .*dnat ip to ([0-9.]+):([0-9]+)/);'
+
+    [ -f "$upnp_ucode" ] || return 0
+    if ! grep -Fq "$old_pattern" "$upnp_ucode"; then
+        return 0
+    fi
+
+    sed -i 's|th dport (\[0-9\]+) dnat ip to (\[0-9\.\]+):(\[0-9\]+)/);|th dport ([0-9]+) .*dnat ip to ([0-9.]+):([0-9]+)/);|g' "$upnp_ucode" || return 1
+    if grep -Fq "$old_pattern" "$upnp_ucode" || ! grep -Fq "$new_pattern" "$upnp_ucode"; then
+        echo "错误: 修补 luci-app-upnp nft counter 正则失败: $upnp_ucode" >&2
+        return 1
+    fi
+    echo "已修补 luci-app-upnp nftables counter 解析正则 (openwrt/luci#9269)"
+}
+
 reset_custom_package_dir() {
     if [ -z "$TARGET_DIR" ] || [ "$TARGET_DIR" = "/" ]; then
         echo "错误: TARGET_DIR 异常，拒绝删除: '$TARGET_DIR'"
@@ -373,6 +393,7 @@ verify_single_source_state() {
 
 main() {
     patch_rust_makefile || { echo "错误: patch_rust_makefile 失败" >&2; return 1; }
+    patch_luci_upnp_nft_counter || { echo "错误: patch_luci_upnp_nft_counter 失败" >&2; return 1; }
     reset_custom_package_dir || { echo "错误: 重置 package/custom 失败" >&2; return 1; }
     remove_conflicting_makefiles || { echo "错误: 冲突 Makefile 清理失败" >&2; return 1; }
     clone_custom_repos || { echo "错误: 自定义仓库克隆失败" >&2; return 1; }

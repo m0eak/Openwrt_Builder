@@ -358,6 +358,55 @@ bash_case reset-mkdir-failure "$build3" 'TARGET_DIR="$(mktemp -d)"; mkdir() { re
 build4="$(mktemp -d -t custom-pkg-probe.XXXXXX)"; tmp_dirs+=("$build4")
 bash_case remove-find-failure "$build4" 'find() { return 3; }' 'remove_conflicting_makefiles'
 
+# 13) patch_luci_upnp_nft_counter: missing file is a no-op, legacy upstream
+# regex is patched idempotently (matching openwrt/luci#9269), and an upstream
+# rewrite without the legacy regex is left untouched.
+fixture_buildroot
+if ! patch_luci_upnp_nft_counter; then
+    fail "missing luci.upnp should be a no-op"
+fi
+
+upnp_dir="feeds/luci/applications/luci-app-upnp/root/usr/share/rpcd/ucode"
+upnp_file="$upnp_dir/luci.upnp"
+mkdir -p "$upnp_dir"
+cat > "$upnp_file" <<'UPNP_EOF'
+			if (nft) {
+				for (let line = nft.read('line'), num = 1; length(line); line = nft.read('line')) {
+					let m = match(line, /^\t\tiif ".+" @nh,72,8 (0x6|0x11) th dport ([0-9]+) dnat ip to ([0-9.]+):([0-9]+)/);
+				}
+			}
+UPNP_EOF
+
+if ! patch_luci_upnp_nft_counter; then
+    fail "patch_luci_upnp_nft_counter should patch legacy luci.upnp"
+fi
+expected_upnp_line=$'\t\t\t\t\tlet m = match(line, /^\\t\\tiif ".+" @nh,72,8 (0x6|0x11) th dport ([0-9]+) .*dnat ip to ([0-9.]+):([0-9]+)/);'
+if ! grep -Fqx "$expected_upnp_line" "$upnp_file"; then
+    fail "patched luci.upnp did not match expected openwrt/luci#9269 regex"
+fi
+patched_hash="$(sha256_file "$upnp_file")"
+if ! patch_luci_upnp_nft_counter; then
+    fail "patch_luci_upnp_nft_counter should be idempotent on already-patched luci.upnp"
+fi
+[ "$(sha256_file "$upnp_file")" = "$patched_hash" ] || fail "second patch_luci_upnp_nft_counter run must not modify file"
+
+# Verify the patched POSIX ERE matches both counter-bearing (miniupnpd 2.3.11)
+# and legacy counter-free nftables upnp_prerouting lines.
+upnp_ere='^\t\tiif ".+" @nh,72,8 (0x6|0x11) th dport ([0-9]+) .*dnat ip to ([0-9.]+):([0-9]+)'
+printf '\t\tiif "pppoe-wan" @nh,72,8 0x11 th dport 8567 counter packets 0 bytes 0 dnat ip to 192.168.100.216:8567\n' | \
+    grep -Eq "$(printf '%b' "$upnp_ere")" || fail "patched regex must match miniupnpd 2.3.11 counter line"
+printf '\t\tiif "pppoe-wan" @nh,72,8 0x6 th dport 443 dnat ip to 192.168.100.216:443\n' | \
+    grep -Eq "$(printf '%b' "$upnp_ere")" || fail "patched regex must match legacy counter-free line"
+
+cat > "$upnp_file" <<'UPNP_EOF'
+			const nft = popen('nft -j list chain inet fw4 upnp_prerouting 2>/dev/null');
+UPNP_EOF
+upstream_hash="$(sha256_file "$upnp_file")"
+if ! patch_luci_upnp_nft_counter; then
+    fail "patch_luci_upnp_nft_counter should be a no-op after upstream rewrite"
+fi
+[ "$(sha256_file "$upnp_file")" = "$upstream_hash" ] || fail "patch_luci_upnp_nft_counter must not modify upstream-rewritten luci.upnp"
+
 if [ "$FAILED" != "0" ]; then
     echo "test-custom-package-preparation: FAILURE" >&2
     exit 1
