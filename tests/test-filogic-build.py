@@ -198,7 +198,7 @@ class ImageTests(unittest.TestCase):
               b"luci-app-ttyd - 1\nttyd - 1\nluci-app-wifischedule - 1\nwifischedule - 1\n"
               b"default-settings-m0eak - 1\neasytier - 1\nfancontrol - 1\n"
               b"luci-app-easytier - 1\nluci-app-fancontrol - 1\nluci-app-passwall2 - 1\n"
-              b"luci-app-vantage - 1\nluci-theme-vantage - 1\n")
+              b"luci-app-vantage - 1\nluci-app-vantage-aps - 1\nluci-theme-vantage - 1\n")
         images = []
         for suffix, kind, filesystem, content in (
             ("initramfs-kernel.bin", "kernel", "initramfs", b"initramfs image"),
@@ -247,14 +247,15 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual((package_list / "packages.txt").read_text().splitlines(), [
                     "luci-app-easytier", "luci-app-fancontrol", "luci-app-mtwifi-cfg",
                     "luci-app-passwall2", "luci-app-ttyd", "luci-app-vantage",
-                    "luci-app-wifischedule",
+                    "luci-app-vantage-aps", "luci-app-wifischedule",
                 ])
                 self.assertEqual((package_list / "packages-full.txt").read_text().splitlines(),
                                  sorted(installed))
                 self.assertIn("kmod-hwmon-pwmfan - 1", (firmware / f"{prefix}.manifest").read_text())
                 for pkg in (
                     "default-settings-m0eak", "luci-app-passwall2", "easytier",
-                    "fancontrol", "luci-app-vantage", "luci-theme-vantage",
+                    "fancontrol", "luci-app-vantage", "luci-app-vantage-aps",
+                    "luci-theme-vantage",
                 ):
                     with self.subTest(missing_custom=pkg):
                         bad_dir = Path(tmp) / f"missing-{pkg}"

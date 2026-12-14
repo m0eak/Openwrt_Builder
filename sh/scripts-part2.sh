@@ -204,23 +204,31 @@ flatten_feed_layout_repos() {
 }
 
 flatten_vantage_repo() {
-    # 将 Vantage 双包仓库展开为两个可被 OpenWrt 发现的包目录。
+    # 将 Vantage 多包仓库展开为可被 OpenWrt 发现的独立包目录（含 theme / app / aps 等扩展）。
     local src="$TARGET_DIR/luci-theme-vantage"
     local theme_tmp="$TARGET_DIR/.luci-theme-vantage.pkg"
+    local pkg_dir
+    local pkg_name
+    local flattened=()
 
     if [ ! -d "$src/luci-theme-vantage" ]; then
         return 0
     fi
 
-    echo "展开双包仓库: luci-theme-vantage"
+    echo "展开 Vantage 多包仓库: luci-theme-vantage"
     rm -rf "$theme_tmp" || return 1
     mv "$src/luci-theme-vantage" "$theme_tmp" || return 1
-    if [ -d "$src/luci-app-vantage" ]; then
-        mv "$src/luci-app-vantage" "$TARGET_DIR/luci-app-vantage" || return 1
-    fi
+    flattened+=("luci-theme-vantage")
+    for pkg_dir in "$src"/luci-app-vantage*; do
+        [ -d "$pkg_dir" ] && [ -f "$pkg_dir/Makefile" ] || continue
+        pkg_name="$(basename "$pkg_dir")"
+        rm -rf "$TARGET_DIR/$pkg_name" || return 1
+        mv "$pkg_dir" "$TARGET_DIR/$pkg_name" || return 1
+        flattened+=("$pkg_name")
+    done
     rm -rf "$src" || return 1
     mv "$theme_tmp" "$TARGET_DIR/luci-theme-vantage" || return 1
-    echo "已展开: package/custom/luci-theme-vantage + package/custom/luci-app-vantage"
+    echo "已展开 Vantage 包: ${flattened[*]}"
 }
 
 prepare_honk_packages() {

@@ -407,6 +407,29 @@ if ! patch_luci_upnp_nft_counter; then
 fi
 [ "$(sha256_file "$upnp_file")" = "$upstream_hash" ] || fail "patch_luci_upnp_nft_counter must not modify upstream-rewritten luci.upnp"
 
+# 14) flatten_vantage_repo flattens theme, dashboard, aps, and sibling add-ons
+# while dropping non-package repo directories.
+fixture
+vantage_src="$TARGET_DIR/luci-theme-vantage"
+mkdir -p "$vantage_src/luci-theme-vantage" \
+    "$vantage_src/luci-app-vantage" \
+    "$vantage_src/luci-app-vantage-aps" \
+    "$vantage_src/luci-app-vantage-traffic" \
+    "$vantage_src/dev" \
+    "$TARGET_DIR/luci-app-vantage-aps"
+for pkg in luci-theme-vantage luci-app-vantage luci-app-vantage-aps luci-app-vantage-traffic; do
+    : > "$vantage_src/$pkg/Makefile"
+done
+: > "$TARGET_DIR/luci-app-vantage-aps/stale"
+if ! flatten_vantage_repo; then
+    fail "flatten_vantage_repo should flatten multi-package Vantage repository"
+fi
+for pkg in luci-theme-vantage luci-app-vantage luci-app-vantage-aps luci-app-vantage-traffic; do
+    [ -f "$TARGET_DIR/$pkg/Makefile" ] || fail "Vantage package should be flattened: $pkg"
+done
+[ ! -e "$TARGET_DIR/luci-app-vantage-aps/stale" ] || fail "stale Vantage add-on directory should be replaced"
+[ ! -e "$TARGET_DIR/luci-theme-vantage/dev" ] || fail "non-package Vantage repo files should be removed"
+
 if [ "$FAILED" != "0" ]; then
     echo "test-custom-package-preparation: FAILURE" >&2
     exit 1

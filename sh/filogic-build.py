@@ -23,6 +23,7 @@ MT3600BE_CUSTOM_PACKAGES = {
     "luci-app-fancontrol",
     "luci-app-passwall2",
     "luci-app-vantage",
+    "luci-app-vantage-aps",
     "luci-theme-vantage",
 }
 MAKE_VARS = (
