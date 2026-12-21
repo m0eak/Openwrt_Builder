@@ -13,11 +13,11 @@ on:
       tag:
         description: 'libwrt 版本'
         required: false
-        default: '25.12.6'
+        default: '25.12.7'
 
 env:
   REPO_URL_IMM: https://github.com/m0eak/libwrt.git
-  REPO_BRANCH: 25.12.6
+  REPO_BRANCH: 25.12.7
 
 jobs:
   axt1800:
@@ -29,7 +29,7 @@ jobs:
       extra_config_file: ${{ github.event.inputs.docker == 'true' && './config/docker-ipq.config' || '' }}
       workflow_name: AXT-1800
       repo_url: https://github.com/m0eak/libwrt.git
-      repo_branch: ${{ github.event.inputs.tag || '25.12.6' }}
+      repo_branch: ${{ github.event.inputs.tag || '25.12.7' }}
 
   publish_release:
     name: 汇总并发布固件
