@@ -12,6 +12,7 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${PWD}/package/custom"
+EASYTIER_PIN_VERSION="2.7.2"
 
 declare -A REPOS=(
     ["https://github.com/sbwml/luci-app-mosdns"]=""
@@ -34,7 +35,7 @@ declare -A REPOS=(
     ["https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git"]=""
     ["https://github.com/m0eak/openwrt-gecoosac.git"]=""
     ["https://github.com/miaoermua/luci-app-leigod-acc.git"]=""
-    ["https://github.com/EasyTier/luci-app-easytier"]="v2.6.4"
+    ["https://github.com/EasyTier/luci-app-easytier"]=""
     ["https://github.com/Openwrt-Passwall/openwrt-passwall2"]=""
     ["https://github.com/Openwrt-Passwall/openwrt-passwall"]=""
     ["https://github.com/Openwrt-Passwall/openwrt-passwall-packages"]=""
@@ -181,6 +182,27 @@ verify_turboacc_makefile() {
     fi
 
     echo "找到 turboacc Makefile，继续执行"
+}
+
+pin_easytier_version() {
+    local version_mk="$TARGET_DIR/luci-app-easytier/version.mk"
+
+    if [ ! -f "$version_mk" ]; then
+        echo "错误: 缺少 EasyTier 版本文件: $version_mk" >&2
+        return 1
+    fi
+
+    if ! grep -Eq '^[[:space:]]*EASYTIER_VERSION[[:space:]]*=' "$version_mk"; then
+        echo "错误: EasyTier version.mk 缺少 EASYTIER_VERSION 定义: $version_mk" >&2
+        return 1
+    fi
+
+    sed -i -E "s|^[[:space:]]*EASYTIER_VERSION[[:space:]]*=.*|EASYTIER_VERSION=${EASYTIER_PIN_VERSION}|" "$version_mk" || return 1
+    if ! grep -Eq "^EASYTIER_VERSION=${EASYTIER_PIN_VERSION}\$" "$version_mk"; then
+        echo "错误: 锁定 EasyTier 版本失败: $version_mk" >&2
+        return 1
+    fi
+    echo "已锁定 EasyTier 版本为 ${EASYTIER_PIN_VERSION}: $version_mk"
 }
 
 flatten_feed_layout_repos() {
@@ -405,6 +427,7 @@ main() {
     reset_custom_package_dir || { echo "错误: 重置 package/custom 失败" >&2; return 1; }
     remove_conflicting_makefiles || { echo "错误: 冲突 Makefile 清理失败" >&2; return 1; }
     clone_custom_repos || { echo "错误: 自定义仓库克隆失败" >&2; return 1; }
+    pin_easytier_version || { echo "错误: EasyTier 版本锁定失败" >&2; return 1; }
     flatten_feed_layout_repos || { echo "错误: feed 布局展开失败" >&2; return 1; }
     flatten_vantage_repo || { echo "错误: Vantage 布局展开失败" >&2; return 1; }
     prepare_honk_packages || { echo "错误: Honk 包准备失败" >&2; return 1; }

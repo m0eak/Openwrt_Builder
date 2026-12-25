@@ -430,6 +430,34 @@ done
 [ ! -e "$TARGET_DIR/luci-app-vantage-aps/stale" ] || fail "stale Vantage add-on directory should be replaced"
 [ ! -e "$TARGET_DIR/luci-theme-vantage/dev" ] || fail "non-package Vantage repo files should be removed"
 
+# 15) pin_easytier_version pins version.mk to EASYTIER_PIN_VERSION idempotently
+# and rejects missing or malformed version.mk files.
+fixture
+mkdir -p "$TARGET_DIR/luci-app-easytier"
+et_ver="$TARGET_DIR/luci-app-easytier/version.mk"
+cat > "$et_ver" <<'ET_EOF'
+# EasyTier Version Configuration
+EASYTIER_VERSION=2.7.0
+ET_EOF
+if ! pin_easytier_version; then
+    fail "pin_easytier_version should pin version.mk to ${EASYTIER_PIN_VERSION}"
+fi
+grep -Fqx "EASYTIER_VERSION=${EASYTIER_PIN_VERSION}" "$et_ver" || fail "version.mk was not updated to EASYTIER_VERSION=${EASYTIER_PIN_VERSION}"
+et_hash="$(sha256_file "$et_ver")"
+if ! pin_easytier_version; then
+    fail "pin_easytier_version should be idempotent"
+fi
+[ "$(sha256_file "$et_ver")" = "$et_hash" ] || fail "second pin_easytier_version run must not modify file"
+
+printf '# missing key\n' > "$et_ver"
+if pin_easytier_version; then
+    fail "pin_easytier_version should reject version.mk without EASYTIER_VERSION"
+fi
+rm -f "$et_ver"
+if pin_easytier_version; then
+    fail "pin_easytier_version should reject missing version.mk"
+fi
+
 if [ "$FAILED" != "0" ]; then
     echo "test-custom-package-preparation: FAILURE" >&2
     exit 1
