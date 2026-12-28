@@ -441,13 +441,34 @@ jobs:
           fi
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "MT7987 toolchain key $key"
+          if [[ "$PRODUCER" == true ]]; then
+            cache_key=$(python3 "$GITHUB_WORKSPACE/sh/toolchain-cache-key.py" "$OPENWRT_PATH")
+            echo "cache-key=$cache_key" >> "$GITHUB_OUTPUT"
+            echo "MT7987 toolchain cache key $cache_key"
+          fi
+
+      - name: Cache MT7987 toolchain archive
+        id: filogic-toolchain-cache
+        if: ${{ inputs.cache_toolchain != 'false' && inputs.filogic_toolchain_producer && !inputs.producer_validation }}
+        uses: actions/cache@v4
+        with:
+          key: mt7987-toolchain-v1-${{ steps.filogic-contract.outputs.cache-key }}
+          path: |
+            ${{ runner.temp }}/mt7987-toolchain/staging.tar.zst
+            ${{ runner.temp }}/mt7987-toolchain/sha256
 
       - name: Build and archive MT7987 host tools and toolchain
-        if: ${{ inputs.filogic_toolchain_producer && !inputs.producer_validation }}
+        if: ${{ inputs.filogic_toolchain_producer && !inputs.producer_validation && steps.filogic-toolchain-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           python3 sh/filogic-build.py build-tools "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" --jobs "$(nproc)"
           python3 sh/filogic-build.py pack "$OPENWRT_PATH" "$RUNNER_TEMP/mt7987.json" "$RUNNER_TEMP/mt7987-toolchain"
+
+      - name: Refresh MT7987 toolchain contract from cache
+        if: ${{ inputs.filogic_toolchain_producer && !inputs.producer_validation && steps.filogic-toolchain-cache.outputs.cache-hit == 'true' }}
+        shell: bash
+        run: |
+          python3 sh/filogic-build.py refresh-cache "$RUNNER_TEMP/mt7987.json" "$RUNNER_TEMP/mt7987-toolchain"
 
       - name: Upload MT7987 toolchain artifact
         if: ${{ inputs.filogic_toolchain_producer && !inputs.producer_validation }}
@@ -492,58 +513,23 @@ jobs:
           python3 "$GITHUB_WORKSPACE/sh/ipq-shared-build.py" patch-manifests \
             --source-root "$PWD"
 
-      - name: Fingerprint shared cache inputs
+      - name: Fingerprint toolchain cache inputs
         id: cache-input
-        if: ${{ inputs.filogic_profile == '' }}
+        if: ${{ inputs.cache_toolchain != 'false' && inputs.filogic_profile == '' }}
         shell: bash
         run: |
           set -euo pipefail
-          cd openwrt
-
-          fingerprint=$(
-            {
-              printf 'config=%s\n' "$(sha256sum .config | cut -d ' ' -f1)"
-              printf 'feeds-conf=%s\n' "$(sha256sum feeds.conf.default | cut -d ' ' -f1)"
-
-              for feed_dir in feeds/*; do
-                [ -d "$feed_dir" ] || continue
-                feed_root=$(git -C "$feed_dir" rev-parse --show-toplevel 2>/dev/null) || continue
-                feed_path=$(cd "$feed_dir" && pwd -P)
-                [ "$feed_root" = "$feed_path" ] || continue
-                commit=$(git -C "$feed_dir" rev-parse --verify HEAD)
-                printf 'feed:%s=%s\n' "${feed_dir#feeds/}" "$commit"
-              done
-
-              golang_feed=feeds/packages/lang/golang
-              if [ -d "$golang_feed" ]; then
-                golang_root=$(git -C "$golang_feed" rev-parse --show-toplevel 2>/dev/null || true)
-                golang_path=$(cd "$golang_feed" && pwd -P)
-                if [ "$golang_root" = "$golang_path" ]; then
-                  commit=$(git -C "$golang_feed" rev-parse --verify HEAD)
-                  printf 'golang-feed=%s\n' "$commit"
-                fi
-              fi
-
-              for custom_dir in package/custom/*; do
-                [ -d "$custom_dir" ] || continue
-                custom_root=$(git -C "$custom_dir" rev-parse --show-toplevel 2>/dev/null) || continue
-                custom_path=$(cd "$custom_dir" && pwd -P)
-                [ "$custom_root" = "$custom_path" ] || continue
-                commit=$(git -C "$custom_dir" rev-parse --verify HEAD)
-                printf 'custom:%s=%s\n' "${custom_dir#package/custom/}" "$commit"
-              done
-            } | LC_ALL=C sort | sha256sum | cut -d ' ' -f1
-          )
-
+          fingerprint=$(python3 "$GITHUB_WORKSPACE/sh/toolchain-cache-key.py" "$OPENWRT_PATH")
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-          echo "Shared cache input fingerprint: $fingerprint"
+          echo "Toolchain cache fingerprint: $fingerprint"
 
       - name: Cache toolchain
+        id: cache-toolchain
         uses: HiGarfield/cachewrtbuild@main
         if: ${{ inputs.cache_toolchain != 'false' && inputs.filogic_profile == '' }}
         with:
-          ccache: true
-          mixkey: ${{ github.workflow }}-${{ inputs.workflow_name }}-${{ hashFiles(inputs.config_file, '**/scripts-part*.sh') }}-${{ steps.cache-input.outputs.fingerprint }}
+          ccache: false
+          mixkey: v2-${{ github.workflow }}-${{ inputs.workflow_name }}-${{ steps.cache-input.outputs.fingerprint }}
           prefix: ${{ steps.clone-source.outputs.openwrt-path }}
 
       - name: Download packages
