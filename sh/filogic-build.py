@@ -167,7 +167,7 @@ def pack_tools(source, contract_file, bundle):
     paths = toolchain_paths(source, contract)
     installed_stamps(source, contract)
     check_binaries(source, contract)
-    bundle.mkdir()
+    bundle.mkdir(parents=True, exist_ok=True)
     archive = bundle / "staging.tar.zst"
     subprocess.run(
         ["tar", "-I", "zstd -T2 -3", "--exclude=staging_dir/host/.prereq-build",
@@ -183,6 +183,18 @@ def stamp_snapshot(stamps):
         str(stamp): [stamp.stat().st_ino, stamp.stat().st_mtime_ns]
         for stamp in stamps
     }
+
+
+def refresh_cached_bundle(contract_file, bundle):
+    archive = bundle / "staging.tar.zst"
+    checksum_file = bundle / "sha256"
+    if not archive.is_file() or not archive.stat().st_size:
+        raise ValueError(f"missing cached toolchain archive: {archive}")
+    if not checksum_file.is_file() or not checksum_file.stat().st_size:
+        raise ValueError(f"missing cached toolchain checksum: {checksum_file}")
+    if digest(archive) != checksum_file.read_text().strip():
+        raise ValueError("cached toolchain archive checksum mismatch")
+    (bundle / "contract.json").write_bytes(contract_file.read_bytes())
 
 
 def restore_tools(source, contract_file, bundle, expected_key):
@@ -381,6 +393,9 @@ def main():
     build.add_argument("source", type=Path)
     build.add_argument("contract", type=Path)
     build.add_argument("--jobs", type=int, required=True)
+    refresh = commands.add_parser("refresh-cache")
+    refresh.add_argument("contract", type=Path)
+    refresh.add_argument("bundle", type=Path)
     for name in ("pack", "restore", "verify-reuse"):
         tools = commands.add_parser(name)
         tools.add_argument("source", type=Path)
@@ -403,6 +418,8 @@ def main():
             print(write_contract(args.source, args.profile, args.contract))
         elif args.command == "build-tools":
             build_tools(args.source.resolve(), args.contract, args.jobs)
+        elif args.command == "refresh-cache":
+            refresh_cached_bundle(args.contract, args.bundle)
         elif args.command == "pack":
             pack_tools(args.source, args.contract, args.bundle)
         elif args.command == "restore":
